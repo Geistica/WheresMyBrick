@@ -1,0 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# The app's saved manual readings
+.cache/
+
+# LEGO's manuals are © the LEGO Group: never upload them
+Manuals/
+*.pdf
+*.part
