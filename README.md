@@ -184,6 +184,9 @@ The app cuts out the picture above every count label (about 550 in a
 two-book set). It then matches each one to the parts list picture it looks
 most like, by outline, shading and colour.
 
+Pieces that touch their neighbour in the parts box are cut apart. The big "2x"
+on a sub-build means "build this twice", so it isn't counted as a piece.
+
 Technic axles of different lengths look the same, so the app also reads the
 length number in the circle next to them (as text in newer manuals, as a
 picture in older ones). Left/right versions of a part are told apart by
@@ -209,21 +212,21 @@ quantity). The settings were only tuned on the first two:
 
 | Set | Different pieces | Exact |
 |---|---|---|
-| 9515 (Star Wars, 2012) | 234 | 81% |
-| 42115 (Technic, 2020) | 292 | 79% |
-| 41395 (Friends, 2020) | 282 | 90% |
-| 76139 (Batman, 2019) | 495 | 87% |
-| 60215 (City, 2019) | 204 | 87% |
+| 9515 (Star Wars, 2012) | 234 | 82% |
+| 42115 (Technic, 2020) | 294 | 82% |
+| 41395 (Friends, 2020) | 284 | 92% |
+| 76139 (Batman, 2019) | 496 | 92% |
+| 60215 (City, 2019) | 208 | 88% |
 | 21034 (Architecture, 2017) | 98 | 85% |
-| 7965 (Star Wars, 2011) | 249 | 85% |
-| 10497 (Icons, 2022) | 277 | 77% |
+| 7965 (Star Wars, 2011) | 249 | 84% |
+| 10497 (Icons, 2022) | 287 | 83% |
 
 `evaluate.py` measures this again: put each set's PDFs in a folder of its own
 under `testset` and run `.venv\Scripts\python evaluate.py`.
 `make_examples.py` then collects matching picture pairs, for anyone who wants
 to train a better matcher.
 
-Most of what's left on 9515 are minifigure parts (30 of the 44): the manual
+Most of what's left on 9515 are minifigure parts (30 of the 42): the manual
 shows minifigures already built, without a parts box, so there's nothing to
 find. The app says so for those parts ("Minifig part, shown built"). Other
 weak spots: pieces drawn very differently in the steps than in the parts

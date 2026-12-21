@@ -169,22 +169,49 @@ def _is_frame(comp: np.ndarray) -> bool:
                 and comp[:, -t:].any(axis=1).mean() > 0.85 and comp[t:-t, t:-t].mean() < 0.4)
 
 
+def _count_labels(words) -> list:
+    """The "Nx" labels among a page's words, as (number, word).
+
+    Some PDFs store a label twice at the same place, or as two words ("4", "x")."""
+    out = []
+    for n, w in enumerate(words):
+        if w[4] == "x" and n and re.fullmatch(r"\d{1,3}", words[n - 1][4]):
+            v = words[n - 1]
+            if abs(v[1] - w[1]) < 1 and abs(w[0] - v[2]) < 2:
+                w = (v[0], v[1], w[2], w[3], v[4] + "x") + tuple(w[5:])
+        if COUNT_RE.match(w[4]) and not any(
+                o[4] == w[4] and abs(o[0] - w[0]) < 1.5 and abs(o[1] - w[1]) < 1.5 for _, o in out):
+            out.append((n, w))
+    return out
+
+
+def _element_id(words, label) -> Optional[str]:
+    """The element ID printed right under a parts list label."""
+    h = label[3] - label[1]
+    under = [(w[1], w[4]) for w in words if ID_RE.match(w[4]) and abs(w[0] - label[0]) < 4
+             and 0.3 * h < w[1] - label[1] < 1.8 * h]
+    return min(under)[1] if under else None
+
+
 def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray] = None,
                     words=None) -> list[Entry]:
     """Cut out the part drawn above every "Nx" label on a page."""
     words = words if words is not None else page.get_text("words")
-    labels = [(k, w) for k, w in enumerate(words) if COUNT_RE.match(w[4])]
+    labels = _count_labels(words)
     if not labels:
         return []
     k = IDX_DPI / 72.0
     img = img if img is not None else finder.render(page, IDX_DPI)
     H, W = img.shape[:2]
     text = _words_mask(img.shape, words, k)
+    tb = text_badges(img, words, k)
     # Every label proposes the pictures it could belong to; afterwards each picture
     # goes to at most one label, closest pair first (two labels side by side must
     # not both claim the same part).
-    proposals = []        # (distance, label no., picture key, build args)
-    for idx, w in labels:
+    def propose(idx, w, close, edges) -> list:
+        """[(distance, label no., picture key, build args)] for one label.
+        close: gaps up to about this many px inside a part are bridged."""
+        proposals = []
         lx0, ly0, lx1, ly1 = w[0] * k, w[1] * k, w[2] * k, w[3] * k
         # background = colour around the label, text pixels excluded
         bx0, by0 = int(max(lx0 - 5 * k, 0)), int(max(ly0 - 2 * k, 0))
@@ -192,7 +219,7 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
         patch, tpatch = img[by0:by1, bx0:bx1], text[by0:by1, bx0:bx1]
         bgpx = patch[tpatch == 0]
         if len(bgpx) < 5:
-            continue
+            return []
         bg = np.median(bgpx, axis=0)
         bg_spread = float(np.percentile(np.abs(bgpx.astype(np.int16) - bg).max(axis=1), 90))
         tol = min(max(26.0, bg_spread * 2 + 10), TOL_MAX)
@@ -206,9 +233,11 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
         # (light gray, tan, white) whole on a light, textured background.
         gray = cv2.GaussianBlur(cv2.cvtColor(img[wy0:wy1, wx0:wx1], cv2.COLOR_BGR2GRAY), (3, 3), 0)
         edge = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1))
-        fg[edge > 160] = 255
+        if edges:
+            fg[edge > 160] = 255
         fg[text[wy0:wy1, wx0:wx1] > 0] = 0
-        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        if close > 1:
+            fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((close, close), np.uint8))
         n, lab, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
         # A part can touch the outline of its parts box: erase the outline, keep the rest
         framed = False
@@ -237,6 +266,9 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
             left = wx0 + x
             if not (left - 12 * k <= lx0 <= left + cw + 4 * k):
                 continue                            # label must sit under the part
+            if max(cw, ch) < 16 * k and any(abs(left + cw / 2 - bx) < 2 * k and abs(wy0 + y + ch / 2 - by) < 2 * k
+                                            for _, (bx, by) in tb):
+                continue                            # a length badge, not a part
             d = gap + 0.4 * abs(left - lx0)
             key = (left, wy0 + y, cw, ch)
             # cut out the picture now (small), so the big label map can be dropped
@@ -257,23 +289,41 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
             crop = img[wy0 + Y0:wy0 + Y1, wx0 + X0:wx0 + X1].copy()
             box = ((wx0 + X0) / k, (wy0 + Y0) / k, (wx0 + X1) / k, (wy0 + Y1) / k)
             proposals.append((d, idx, key, (w, box, crop, mask)))
+        return proposals
+
+    def assign(proposals, taken) -> dict:
+        res, used = {}, set(taken)
+        for d, idx, key, args in sorted(proposals, key=lambda t: t[0]):
+            if idx not in res and key not in used:
+                res[idx] = (key, args)
+                used.add(key)
+        return res
+
+    got = assign([q for idx, w in labels for q in propose(idx, w, 5, True)], ())
+    # A label without a picture usually has a part that touches its neighbour, and the
+    # neighbour's label got both. Cut those again, finer; keep it only if it helps.
+    for close, edges in ((3, True), (1, True), (1, False)):
+        lost = [(idx, w) for idx, w in labels if idx not in got]
+        if not lost:
+            break
+        again = dict(lost)
+        for idx, w in labels:
+            if idx in got:
+                x0, y0, x1, y1 = got[idx][1][1]
+                if any(x0 - 4 <= v[0] <= x1 + 4 and y0 <= v[1] <= y1 + 22 for _, v in lost):
+                    again[idx] = w
+        new = assign([q for idx, w in again.items() for q in propose(idx, w, close, edges)],
+                     [key for idx, (key, _) in got.items() if idx not in again])
+        if len(new) > len(again) - len(lost) and all(idx in new for idx in again if idx in got):
+            got.update(new)
 
     out = []
-    used_labels, used_pics = set(), set()
-    for d, idx, key, (w, box, crop, mask) in sorted(proposals, key=lambda t: t[0]):
-        if idx in used_labels or key in used_pics:
-            continue
-        used_labels.add(idx)
-        used_pics.add(key)
-        eid = None
-        nxt = words[idx + 1] if idx + 1 < len(words) else None
-        if nxt and ID_RE.match(nxt[4]) and abs(nxt[0] - w[0]) < 4:
-            eid = nxt[4]
+    for idx, (key, (w, box, crop, mask)) in got.items():
+        eid = _element_id(words, w)
         out.append(Entry(book, page.number, int(COUNT_RE.match(w[4]).group(1)),
                          box, tuple(w[:4]), crop, mask, eid))
     # length badges: each badge goes to the one part it is closest to
     owner = {}
-    tb = text_badges(img, words, k)
     for n, e in enumerate(out):
         found = None
         x0, y0, x1, y1 = (v * k for v in e.box)
@@ -360,7 +410,7 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
-CACHE_VERSION = 11
+CACHE_VERSION = 12
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -
@@ -570,7 +620,7 @@ def _extract_job(args):
     for p in pages:
         page = doc[p]
         words = page.get_text("words")
-        if not any(COUNT_RE.match(w[4]) for w in words):
+        if not _count_labels(words):
             continue
         out += extract_entries(page, book, words=words)
     return out
@@ -813,6 +863,23 @@ def cache_path(paths: list, cache_dir: str) -> str:
     return os.path.join(cache_dir, f"index_{h.hexdigest()[:16]}.pkl")
 
 
+SUBBUILD_LABEL = 1.4           # "2x" on a sub-build is printed twice as tall as a part's
+
+
+def _split_entries(entries) -> tuple:
+    """(parts list entries, step entries). Left out: "build this twice" labels, which
+    aren't parts, and leftovers on the parts list pages."""
+    plist = [e for e in entries if e.element_id]
+    pages: dict = {}
+    for e in plist:
+        pages[(e.book, e.page)] = pages.get((e.book, e.page), 0) + 1
+    steps = [e for e in entries if not e.element_id and pages.get((e.book, e.page), 0) < 10]
+    if steps:
+        usual = float(np.median([e.label[3] - e.label[1] for e in steps]))
+        steps = [e for e in steps if e.label[3] - e.label[1] < SUBBUILD_LABEL * usual]
+    return plist, steps
+
+
 def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
                 page_counts: Optional[list] = None) -> Optional[Index]:
     """Read all PDFs of a set and match every parts-box entry to the parts list.
@@ -832,8 +899,7 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
             entries += f.result()
             if progress:
                 progress(k + 1, 2 * len(jobs))
-    plist = [e for e in entries if e.element_id]
-    steps = [e for e in entries if not e.element_id]
+    plist, steps = _split_entries(entries)
     cands: list = []
     if plist and steps:
         chunks = [steps[i:i + 12] for i in range(0, len(steps), 12)]
