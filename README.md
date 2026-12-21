@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="96" align="right" alt="">
+
 # Where's My Brick?
 
 **Find every page of a LEGO® instruction manual that uses a certain piece.**

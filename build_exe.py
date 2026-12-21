@@ -17,11 +17,10 @@ NAME = "WheresMyBrick"
 
 
 def make_icon(path):
-    """The yellow brick logo as a multi-size .ico."""
+    """The app icon as a multi-size .ico (each size drawn separately, see icon.py)."""
     sys.path.insert(0, HERE)
-    from app import brick_image
-    sizes = [16, 24, 32, 48, 64, 128, 256]
-    brick_image(256).save(path, sizes=[(s, s) for s in sizes])
+    import icon
+    icon.save_ico(path)
 
 
 def version_file(path):

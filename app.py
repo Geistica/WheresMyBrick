@@ -29,6 +29,7 @@ import pymupdf
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 import finder
+import icon
 import lego_download
 import manual_index
 import settings as cfg
@@ -39,7 +40,6 @@ except ImportError:          # the app still works with the plain Tk theme
     sv_ttk = None
 
 # ---------------------------------------------------------------- look & feel
-LEGO_YELLOW = (255, 205, 3)
 
 PALETTES = {
     "light": dict(TEXT="#1b1b1b", MUTED="#616161", BORDER="#e3e3e3", ACCENT="#005fb8",
@@ -104,20 +104,6 @@ def book_number(doc: pymupdf.Document):
         return None
     nums = {int(w[4]) for w in words if re.fullmatch(r"[1-9]", w[4])}
     return nums.pop() if len(nums) == 1 else None
-
-
-def brick_image(size: int) -> Image.Image:
-    """A small yellow 2x2 LEGO brick, used as logo and window icon."""
-    s = 4                                     # draw big, scale down for smooth edges
-    W = size * s
-    im = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    dark = (200, 150, 0)
-    d.rounded_rectangle((W * .08, W * .30, W * .92, W * .92), radius=W * .10, fill=LEGO_YELLOW, outline=dark, width=s * 2)
-    for cx in (W * .32, W * .68):
-        d.rounded_rectangle((cx - W * .14, W * .10, cx + W * .14, W * .36), radius=W * .06,
-                            fill=LEGO_YELLOW, outline=dark, width=s * 2)
-    return im.resize((size, size), Image.LANCZOS)
 
 
 def _ui_font(name_options, size, weight="normal"):
@@ -696,8 +682,10 @@ class App:
         if geo == "zoomed":
             root.state("zoomed")
         root.minsize(1000, 640)
-        self._icon = ImageTk.PhotoImage(brick_image(64))
-        root.iconphoto(True, self._icon)
+        # several sizes, so Windows picks a sharp one for the title bar and taskbar
+        self._icons = [ImageTk.PhotoImage(icon.icon_image(n)) for n in (64, 48, 32, 16)]
+        self._icon = self._icons[0]
+        root.iconphoto(True, *self._icons)
         self.apply_theme()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         if not paths and self.settings.reopen_last:
@@ -780,7 +768,7 @@ class App:
         header = tk.Frame(self.root, bg=C.CARD)
         header.pack(side="top", fill="x")
         tk.Frame(self.root, bg=C.BORDER, height=1).pack(side="top", fill="x")
-        self._logo = ImageTk.PhotoImage(brick_image(34))
+        self._logo = ImageTk.PhotoImage(icon.icon_image(40))
         tk.Label(header, image=self._logo, bg=C.CARD).pack(side="left", padx=(16, 10), pady=10)
         titles = tk.Frame(header, bg=C.CARD)
         titles.pack(side="left")
@@ -1153,7 +1141,7 @@ class App:
         c = self.canvas
         c.delete("all")
         w, h = max(c.winfo_width(), 400), max(c.winfo_height(), 300)
-        self._empty_logo = ImageTk.PhotoImage(brick_image(96))
+        self._empty_logo = ImageTk.PhotoImage(icon.icon_image(128))
         c.create_image(w // 2, h // 2 - 90, image=self._empty_logo)
         c.create_text(w // 2, h // 2 + 5, text="Open a LEGO instruction manual",
                       font=self.fonts["title"], fill=C.TEXT)
