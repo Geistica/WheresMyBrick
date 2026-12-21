@@ -14,8 +14,33 @@ lists every page that uses it, with the piece highlighted.
 - Shows "19 of 19 pieces found" by checking against the manual's parts list
 - Tells apart similar colours (light vs dark gray, red vs dark red)
 - Runs offline on your PC once the manual is downloaded
+- Light and dark theme, and a single `.exe` that needs no Python
 
 ## Start
+
+### The .exe (no Python needed)
+
+Run **`WheresMyBrick.exe`**. Windows may warn about an unknown app the first
+time ("Windows protected your PC" → **More info** → **Run anyway**), because
+the exe isn't code-signed.
+
+As the exe, the app keeps its settings and cache in
+`%LOCALAPPDATA%\WheresMyBrick`, and downloaded manuals in
+`Documents\Where's My Brick` (changeable in Settings). Put an empty file named
+`portable.txt` next to the exe to keep everything next to it instead, e.g. on
+a USB stick.
+
+To build the exe yourself:
+
+```
+.venv\Scripts\python -m pip install pyinstaller
+.venv\Scripts\python build_exe.py
+```
+
+The result is `dist\WheresMyBrick.exe` (about 140 MB, because it carries
+Python, OpenCV and the PDF library).
+
+### From source
 
 Needs Windows and [Python](https://www.python.org/downloads/) 3.10 or newer.
 
@@ -90,6 +115,22 @@ side panel; click the title to fold them out.
 - Picture search is less reliable (about 44% exact on the test set). It only
   finds pieces drawn about the same way as the one you picked.
 
+## Settings
+
+Click the gear button at the top right.
+
+- **Theme:** same as Windows, light or dark. Switches right away.
+- **Highlight colour:** orange, magenta, green or blue outlines on the page.
+- **Download folder:** where **Download set…** saves manuals.
+- **Open the last manual when the app starts.**
+- **CPU cores to use:** fewer keeps the PC responsive while a manual is read.
+- **Delete cache:** removes the saved manual readings (shows how much space
+  they take). Safe: a manual is just read again the next time it's opened.
+  Your PDFs are not touched.
+- **Reset to defaults.**
+
+The app also remembers its window size and the picture search options.
+
 ## Keys
 
 Arrow keys / Page Up/Down change pages. The mouse wheel flips pages when the
@@ -109,6 +150,8 @@ whole page is visible. Ctrl+wheel zooms.
 | `manual_index.py` | Reads the parts boxes and parts list of a manual |
 | `finder.py` | Picture search (also a command-line tool) |
 | `lego_download.py` | Finds and downloads manuals on lego.com |
+| `settings.py` | Settings, and where files are kept |
+| `build_exe.py` | Builds `WheresMyBrick.exe` with PyInstaller |
 
 ## Legal
 

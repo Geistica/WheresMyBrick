@@ -31,34 +31,62 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk
 import finder
 import lego_download
 import manual_index
+import settings as cfg
 
 try:
     import sv_ttk
 except ImportError:          # the app still works with the plain Tk theme
     sv_ttk = None
 
-CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
-MANUALS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Manuals")
-
 # ---------------------------------------------------------------- look & feel
-TEXT = "#1b1b1b"
-MUTED = "#616161"
-BORDER = "#e3e3e3"
-ACCENT = "#005fb8"
-SEL_BG = "#dbe8f6"
-HOVER_BG = "#eef1f5"
-VIEW_BG = "#e6e8eb"
-SHADOW = "#c9cdd2"
-HIT = (255, 106, 0)          # orange
-MAYBE = (222, 168, 0)        # amber
-GOOD = "#0f7b0f"
-WARN = "#9d5d00"
 LEGO_YELLOW = (255, 205, 3)
+
+PALETTES = {
+    "light": dict(TEXT="#1b1b1b", MUTED="#616161", BORDER="#e3e3e3", ACCENT="#005fb8",
+                  SEL_BG="#dbe8f6", HOVER_BG="#eef1f5", VIEW_BG="#e6e8eb", SHADOW="#c9cdd2",
+                  CARD="#ffffff", BG="#fafafa", GOOD="#0f7b0f", WARN="#9d5d00"),
+    "dark": dict(TEXT="#f3f3f3", MUTED="#a8a8a8", BORDER="#3d3d3d", ACCENT="#57c8ff",
+                 SEL_BG="#2d3f52", HOVER_BG="#2f2f2f", VIEW_BG="#1a1a1a", SHADOW="#0c0c0c",
+                 CARD="#2b2b2b", BG="#1c1c1c", GOOD="#6ccb5f", WARN="#f0b44c"),
+}
+
+
+class C:
+    """Current colours (changed by set_palette)."""
+    TEXT = MUTED = BORDER = ACCENT = SEL_BG = HOVER_BG = VIEW_BG = SHADOW = CARD = BG = GOOD = WARN = ""
+    HIT = MAYBE = (0, 0, 0)
+    DARK = False
+
+
+def set_palette(mode: str, highlight: str = "orange"):
+    for k, v in PALETTES[mode].items():
+        setattr(C, k, v)
+    C.HIT, C.MAYBE = cfg.HIGHLIGHTS.get(highlight, cfg.HIGHLIGHTS["orange"])
+    C.DARK = mode == "dark"
+
+
+set_palette("light")
+
+
+def dark_title_bar(win: tk.Misc, dark: bool):
+    """Windows 10/11: make the window's title bar dark or light to match the theme."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):          # DWMWA_USE_IMMERSIVE_DARK_MODE (new, old)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), 4) == 0:
+                break
+    except Exception:
+        pass
 
 ICONS = {  # Segoe Fluent Icons / MDL2 code points
     "open": "\uE8E5", "add": "\uE710", "prev": "\uE76B", "next": "\uE76C",
     "list": "\uE8FD", "zoom_in": "\uE8A3", "zoom_out": "\uE71F", "fit": "\uE9A6",
-    "search": "\uE721", "stop": "\uE71A", "download": "\uE896",
+    "search": "\uE721", "stop": "\uE71A", "download": "\uE896", "settings": "\uE713",
 }
 
 
@@ -152,7 +180,7 @@ class ResultList(ttk.Frame):
         self.rows: dict = {}
         self.selected = None
         self._imgs = []
-        self.empty = tk.Label(self.inner, text="", bg=bg, fg=MUTED, font=fonts["small"],
+        self.empty = tk.Label(self.inner, text="", bg=bg, fg=C.MUTED, font=fonts["small"],
                               justify="left", anchor="w", wraplength=290)
         self.empty.pack(fill="x", padx=4, pady=8)
 
@@ -175,15 +203,15 @@ class ResultList(ttk.Frame):
             f = tk.Frame(self.inner, bg=self.bg, cursor="hand2")
             f.pack(fill="x", pady=1)
             th = tk.Label(f, bg="white", width=72, height=52, bd=0, highlightthickness=1,
-                          highlightbackground=BORDER)
+                          highlightbackground=C.BORDER)
             if r.get("thumb"):
                 th.config(image=r["thumb"])
             th.pack(side="left", padx=(4, 10), pady=5)
             txt = tk.Frame(f, bg=self.bg)
             txt.pack(side="left", fill="x", expand=True)
-            t1 = tk.Label(txt, text=r["title"], bg=self.bg, fg=TEXT, font=self.fonts["semibold"], anchor="w")
+            t1 = tk.Label(txt, text=r["title"], bg=self.bg, fg=C.TEXT, font=self.fonts["semibold"], anchor="w")
             t1.pack(fill="x")
-            t2 = tk.Label(txt, text=r["sub"], bg=self.bg, fg=WARN if r.get("maybe") else MUTED,
+            t2 = tk.Label(txt, text=r["sub"], bg=self.bg, fg=C.WARN if r.get("maybe") else C.MUTED,
                           font=self.fonts["small"], anchor="w")
             t2.pack(fill="x")
             widgets = (f, th, txt, t1, t2)
@@ -200,7 +228,7 @@ class ResultList(ttk.Frame):
         row = self.rows.get(key)
         if not row:
             return
-        bg = SEL_BG if key == self.selected else (HOVER_BG if hover else self.bg)
+        bg = C.SEL_BG if key == self.selected else (C.HOVER_BG if hover else self.bg)
         for w in row["bgw"]:
             w.config(bg=bg)
 
@@ -230,6 +258,7 @@ class DownloadDialog:
         top.resizable(False, False)
         top.configure(bg=app.bg)
         top.iconphoto(False, app._icon)
+        dark_title_bar(top, C.DARK)
         self.info = None
         self.vars = []
         self._covers = []
@@ -308,7 +337,7 @@ class DownloadDialog:
         self.vars, self._covers, self.info = [], [], None
         self.go_btn.config(state="disabled")
         self.look_btn.config(state="disabled")
-        self.msg.config(text=f"Looking up set {num} on lego.com…", foreground=MUTED)
+        self.msg.config(text=f"Looking up set {num} on lego.com…", foreground=C.MUTED)
 
         def fn(st):
             info = lego_download.lookup(num)
@@ -329,7 +358,7 @@ class DownloadDialog:
     def _looked_up(self, res, err):
         self.look_btn.config(state="normal")
         if err:
-            self.msg.config(text=err, foreground=WARN)
+            self.msg.config(text=err, foreground=C.WARN)
             return
         info, covers = res
         self.info = info
@@ -342,7 +371,7 @@ class DownloadDialog:
             self.vars.append(v)
             ttk.Checkbutton(row, variable=v).pack(side="left")
             cover = tk.Label(row, bg="white", width=56, height=56, highlightthickness=1,
-                             highlightbackground=BORDER)
+                             highlightbackground=C.BORDER)
             if im:
                 ph = ImageTk.PhotoImage(im)
                 self._covers.append(ph)
@@ -353,11 +382,11 @@ class DownloadDialog:
             txt.pack(side="left", fill="x")
             ttk.Label(txt, text=b.kind).pack(anchor="w")
             ttk.Label(txt, text=b.filename, style="Muted.TLabel").pack(anchor="w")
-        folder = os.path.join(MANUALS_DIR, info.set_no)
+        folder = os.path.join(self.app.settings.manuals_folder, info.set_no)
         have = sum(os.path.exists(os.path.join(folder, b.filename)) for b in info.booklets)
         note = " Already downloaded ones are just opened." if have else ""
         extra = " Other models and extra booklets are unticked." if any(b.extra for b in info.booklets) else ""
-        self.msg.config(text=f"Saved to Manuals\\{info.set_no}.{note}{extra}", foreground=MUTED)
+        self.msg.config(text=f"Saved to {folder}.{note}{extra}", foreground=C.MUTED)
         self.go_btn.config(state="normal")
         self.go_btn.focus_set()
 
@@ -366,9 +395,9 @@ class DownloadDialog:
             return
         chosen = [b for b, v in zip(self.info.booklets, self.vars) if v.get()]
         if not chosen:
-            self.msg.config(text="Tick at least one booklet.", foreground=WARN)
+            self.msg.config(text="Tick at least one booklet.", foreground=C.WARN)
             return
-        folder = os.path.join(MANUALS_DIR, self.info.set_no)
+        folder = os.path.join(self.app.settings.manuals_folder, self.info.set_no)
         self.go_btn.config(state="disabled")
         self.look_btn.config(state="disabled")
         self.bar.pack(anchor="w", pady=(8, 0), before=self.msg)
@@ -389,7 +418,7 @@ class DownloadDialog:
             frac = st["done"] / st["total"] if st["total"] else 0
             self.bar.config(value=100 * (k + frac) / n)
             mb = f"  {st['done'] / 1e6:.1f} of {st['total'] / 1e6:.1f} MB" if st["total"] else ""
-            self.msg.config(text=st.get("label", "") + mb, foreground=MUTED)
+            self.msg.config(text=st.get("label", "") + mb, foreground=C.MUTED)
 
         self._run(fn, self._downloaded, tick)
 
@@ -397,7 +426,7 @@ class DownloadDialog:
         self.bar.pack_forget()
         self.look_btn.config(state="normal")
         if err:
-            self.msg.config(text=err, foreground=WARN)
+            self.msg.config(text=err, foreground=C.WARN)
             self.go_btn.config(state="normal")
             return
         self.close()
@@ -411,6 +440,224 @@ class DownloadDialog:
         except tk.TclError:
             pass
         self.top.destroy()
+
+
+class SettingsDialog:
+    """Theme, highlight colour, download folder, speed, cache and about."""
+
+    def __init__(self, app: "App"):
+        if getattr(app, "_settings_dialog", None) and app._settings_dialog.top.winfo_exists():
+            app._settings_dialog.top.lift()
+            return
+        app._settings_dialog = self
+        self.app = app
+        st = app.settings
+        self.top = top = tk.Toplevel(app.root)
+        top.title("Settings")
+        top.transient(app.root)
+        top.resizable(False, False)
+        top.configure(bg=app.bg)
+        top.iconphoto(False, app._icon)
+        dark_title_bar(top, C.DARK)
+
+        f = ttk.Frame(top, padding=(20, 16, 20, 16))
+        f.pack(fill="both", expand=True)
+
+        # ---- appearance
+        card = self._card(f, "Appearance")
+        self.theme_var = tk.StringVar(value=cfg.THEMES[st.theme])
+        self._row(card, "Theme", lambda p: ttk.Combobox(p, textvariable=self.theme_var, state="readonly",
+                                                        width=20, values=list(cfg.THEMES.values())))
+        self.theme_var.trace_add("write", lambda *_: self._set_theme())
+        self.hl_var = tk.StringVar(value=st.highlight)
+
+        def highlights(p):
+            hl = ttk.Frame(p)
+            for name, (rgb, _) in cfg.HIGHLIGHTS.items():
+                ttk.Radiobutton(hl, text=name.capitalize(), value=name, variable=self.hl_var,
+                                command=self._set_highlight).pack(side="left", padx=(0, 2))
+                tk.Frame(hl, width=12, height=12, bg="#%02x%02x%02x" % rgb).pack(side="left", padx=(0, 12))
+            return hl
+        self._row(card, "Highlight colour", highlights)
+
+        # ---- manuals
+        card = self._card(f, "Manuals")
+        self.folder_var = tk.StringVar(value=st.manuals_folder)
+        def folder(p):
+            row = ttk.Frame(p)
+            ttk.Entry(row, textvariable=self.folder_var, state="readonly", width=40).pack(side="left")
+            ttk.Button(row, text="Change…", command=self._pick_folder).pack(side="left", padx=(6, 0))
+            ttk.Button(row, text="Open", command=lambda: self._open(self.app.settings.manuals_folder)
+                       ).pack(side="left", padx=(6, 0))
+            return row
+        self._row(card, "Download folder", folder)
+        self.reopen_var = tk.BooleanVar(value=st.reopen_last)
+        ttk.Checkbutton(card, text="Open the last manual when the app starts", variable=self.reopen_var,
+                        style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton",
+                        command=self._set_reopen).pack(anchor="w", pady=(8, 0))
+
+        # ---- speed
+        card = self._card(f, "Speed")
+        cpus = os.cpu_count() or 1
+        auto = max(1, min(8, cpus - 1))
+        self._worker_values = [f"Automatic ({auto})"] + [str(n) for n in range(1, cpus + 1)]
+        self.workers_var = tk.StringVar(value=self._worker_values[0] if st.workers <= 0 else str(min(st.workers, cpus)))
+        self._row(card, "CPU cores to use", lambda p: ttk.Combobox(p, textvariable=self.workers_var,
+                                                                   state="readonly", width=20,
+                                                                   values=self._worker_values))
+        self.workers_var.trace_add("write", lambda *_: self._set_workers())
+        ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
+                  text="Used when reading a new manual and for picture search. "
+                       "Fewer cores keep the computer more responsive.").pack(anchor="w", pady=(6, 0))
+
+        # ---- storage
+        card = self._card(f, "Storage")
+        row = ttk.Frame(card)
+        row.pack(fill="x")
+        self.cache_label = ttk.Label(row, text="")
+        self.cache_label.pack(side="left")
+        ttk.Button(row, text="Open folder", command=lambda: self._open(cfg.CACHE_DIR)).pack(side="right")
+        self.clear_btn = ttk.Button(row, text="Delete cache", command=self._clear_cache)
+        self.clear_btn.pack(side="right", padx=(0, 6))
+        ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
+                  text="The cache keeps what the app read from each manual, so it opens instantly. "
+                       "Deleting it is safe: a manual is read again (about 10 seconds) the next time "
+                       "you open it. Your downloaded PDFs are not touched.").pack(anchor="w", pady=(6, 0))
+        self._update_cache_label()
+
+        # ---- about
+        card = self._card(f, "About")
+        ttk.Label(card, text=f"{cfg.APP_NAME}  version {cfg.VERSION}").pack(anchor="w")
+        self.link = ttk.Label(card, text=cfg.REPO_URL, foreground=C.ACCENT, cursor="hand2")
+        self.link.pack(anchor="w", pady=(2, 0))
+        self.link.bind("<Button-1>", lambda e: __import__("webbrowser").open(cfg.REPO_URL))
+        ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
+                  text="LEGO® is a trademark of the LEGO Group, which does not sponsor, authorize "
+                       "or endorse this app.").pack(anchor="w", pady=(6, 0))
+
+        btns = ttk.Frame(f)
+        btns.pack(fill="x", pady=(14, 0))
+        ttk.Button(btns, text="Close", style="Accent.TButton", command=self.close).pack(side="right")
+        ttk.Button(btns, text="Reset to defaults", command=self._reset).pack(side="left")
+
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Escape>", lambda e: self.close())
+        top.update_idletasks()
+        r = app.root
+        x = r.winfo_rootx() + (r.winfo_width() - top.winfo_reqwidth()) // 2
+        y = r.winfo_rooty() + 60
+        top.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        top.grab_set()
+
+    # ------------------------------------------------------------- layout
+    def _card(self, parent, title):
+        ttk.Label(parent, text=title, style="Section.TLabel").pack(anchor="w", pady=(8, 4))
+        card = ttk.Frame(parent, style="Card.TFrame" if sv_ttk else "TFrame", padding=(14, 10))
+        card.pack(fill="x")
+        return card
+
+    @staticmethod
+    def _row(card, label, make):
+        """A labelled row; make(parent) creates the control inside it."""
+        row = ttk.Frame(card)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text=label, width=17).pack(side="left")
+        widget = make(row)
+        widget.pack(side="left")
+        return widget
+
+    # ------------------------------------------------------------- actions
+    def _changed(self):
+        self.app.settings.save()
+
+    def _set_theme(self):
+        key = next(k for k, v in cfg.THEMES.items() if v == self.theme_var.get())
+        if key != self.app.settings.theme:
+            self.app.settings.theme = key
+            self._changed()
+            self.app.apply_theme()
+            self.link.configure(foreground=C.ACCENT)
+
+    def _set_highlight(self):
+        self.app.settings.highlight = self.hl_var.get()
+        self._changed()
+        set_palette(self.app.settings.resolved_theme(), self.app.settings.highlight)
+        self.app.render()
+
+    def _pick_folder(self):
+        d = filedialog.askdirectory(parent=self.top, title="Folder for downloaded manuals",
+                                    initialdir=self.app.settings.manuals_folder)
+        if d:
+            self.app.settings.manuals_dir = os.path.normpath(d)
+            self.folder_var.set(self.app.settings.manuals_folder)
+            self._changed()
+
+    def _set_reopen(self):
+        self.app.settings.reopen_last = bool(self.reopen_var.get())
+        self._changed()
+
+    def _set_workers(self):
+        v = self.workers_var.get()
+        self.app.settings.workers = 0 if v.startswith("Auto") else int(v)
+        self._changed()
+
+    def _update_cache_label(self):
+        size, n = cfg.cache_usage()
+        if n:
+            text = f"{cfg.human_size(size)} for {n} saved manual reading{'s' if n != 1 else ''}"
+        else:
+            text = "Empty"
+        self.cache_label.config(text=text)
+        self.clear_btn.config(state="normal" if n else "disabled")
+
+    def _clear_cache(self):
+        size, n = cfg.cache_usage()
+        if not messagebox.askyesno(
+                "Delete cache?",
+                f"Delete {cfg.human_size(size)} of saved manual readings?\n\n"
+                "Manuals will be read again the next time you open them. "
+                "Your PDFs are not deleted.", parent=self.top):
+            return
+        freed = cfg.clear_cache()
+        self._update_cache_label()
+        self.cache_label.config(text=f"Deleted ({cfg.human_size(freed)} freed)")
+
+    def _reset(self):
+        if not messagebox.askyesno("Reset settings?", "Put all settings back to their defaults?",
+                                   parent=self.top):
+            return
+        keep_files = self.app.settings.last_files
+        new = cfg.Settings()
+        new.last_files = keep_files
+        self.app.settings = new
+        new.save()
+        self.theme_var.set(cfg.THEMES[new.theme])
+        self.hl_var.set(new.highlight)
+        self.folder_var.set(new.manuals_folder)
+        self.reopen_var.set(new.reopen_last)
+        self.workers_var.set(self._worker_values[0])
+        self.app.colour_var.set(new.same_colour)
+        self.app.thr_var.set(new.strictness)
+        self.app._update_thr_label()
+        self.app.apply_theme()
+        self.link.configure(foreground=C.ACCENT)
+
+    @staticmethod
+    def _open(path):
+        os.makedirs(path, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(path)
+        else:
+            import subprocess
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
+
+    def close(self):
+        try:
+            self.top.grab_release()
+        except tk.TclError:
+            pass
+        self.top.destroy()
+        self.app._settings_dialog = None
 
 
 # ---------------------------------------------------------------------- app
@@ -438,25 +685,80 @@ class App:
         self._img = self._preview_img = None
         self._drag = None
         self.ox = self.oy = 8
+        self._built = False
+        self._summary_args = (None, None, 0, "Open a manual to start.")
+        self._index_msg = ("", "MUTED")
+        self.settings = cfg.Settings.load()
 
-        root.title("Where's My Brick?")
-        root.geometry("1400x900")
+        root.title(cfg.APP_NAME)
+        geo = self.settings.geometry
+        root.geometry("1400x900" if not geo or geo == "zoomed" else geo)
+        if geo == "zoomed":
+            root.state("zoomed")
         root.minsize(1000, 640)
-        if sv_ttk:
-            sv_ttk.set_theme("light")
         self._icon = ImageTk.PhotoImage(brick_image(64))
         root.iconphoto(True, self._icon)
-        self._build_ui()
+        self.apply_theme()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+        if not paths and self.settings.reopen_last:
+            paths = [p for p in self.settings.last_files if os.path.exists(p)] or None
         if paths:
             self.open_pdfs(paths)
         else:
             self.root.after(50, self.render)
 
+    # --------------------------------------------------------------- theme
+    def apply_theme(self):
+        """Set colours from the settings; rebuild the window if it already exists."""
+        mode = self.settings.resolved_theme()
+        set_palette(mode, self.settings.highlight)
+        if sv_ttk:
+            sv_ttk.set_theme(mode)
+        if not self._built:
+            self._build_ui()
+            self._built = True
+            dark_title_bar(self.root, C.DARK)
+            return
+        self.stop_search()
+        keep = dict(file=self.file_label.cget("text"), part=self.part_label.cget("text"),
+                    sub=self.part_sub.cget("text"), hint=self.thr_hint.cget("text"), opts=self._opts_open)
+        for w in self.root.winfo_children():
+            if not isinstance(w, tk.Toplevel):
+                w.destroy()
+        self._build_ui()
+        self.file_label.config(text=keep["file"])
+        self.part_label.config(text=keep["part"])
+        self.part_sub.config(text=keep["sub"])
+        self.thr_hint.config(text=keep["hint"])
+        self._show_opts(keep["opts"])
+        self.page_total.config(text=f"/ {len(self.pages)}" if self.pages else "/ –")
+        if self.template is not None:
+            self._show_preview()
+        self._set_summary(*self._summary_args)
+        self._set_index_msg(*self._index_msg)
+        st = self._index_state
+        if st and not st.get("finished"):
+            self.index_bar.pack(side="left", pady=4)
+        self._thumbs.clear()
+        self._refresh_results()
+        self.root.update_idletasks()
+        self.render()
+        dark_title_bar(self.root, C.DARK)
+        for w in self.root.winfo_children():
+            if isinstance(w, tk.Toplevel):
+                w.configure(bg=self.bg)
+                dark_title_bar(w, C.DARK)
+
+    def _set_index_msg(self, text, kind="MUTED"):
+        self._index_msg = (text, kind)
+        self.index_label.config(text=text, fg=getattr(C, kind))
+
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         style = ttk.Style()
-        self.bg = style.lookup("TFrame", "background") or "#fafafa"
+        # the theme's window colour (sv_ttk's own values); asking ttk right after a
+        # theme change can still return the old theme's colour
+        self.bg = (style.lookup("TFrame", "background") or C.BG) if not sv_ttk else C.BG
         self.root.configure(bg=self.bg)
         F = self.fonts = {
             "body": _ui_font(["Segoe UI Variable Text", "Segoe UI"], 10),
@@ -469,24 +771,26 @@ class App:
         }
         self.has_icons = F["icon"][0] in ("Segoe Fluent Icons", "Segoe MDL2 Assets")
         style.configure("Section.TLabel", font=F["section"])
-        style.configure("Muted.TLabel", font=F["small"], foreground=MUTED)
+        style.configure("Muted.TLabel", font=F["small"], foreground=C.MUTED)
         style.configure("Big.TLabel", font=F["big"])
         style.configure("Icon.TButton", font=F["icon"], padding=(8, 5))
         style.configure("IconTool.Toolbutton", font=F["icon"], padding=(8, 5))
 
         # ---- header
-        header = tk.Frame(self.root, bg="white")
+        header = tk.Frame(self.root, bg=C.CARD)
         header.pack(side="top", fill="x")
-        tk.Frame(self.root, bg=BORDER, height=1).pack(side="top", fill="x")
+        tk.Frame(self.root, bg=C.BORDER, height=1).pack(side="top", fill="x")
         self._logo = ImageTk.PhotoImage(brick_image(34))
-        tk.Label(header, image=self._logo, bg="white").pack(side="left", padx=(16, 10), pady=10)
-        titles = tk.Frame(header, bg="white")
+        tk.Label(header, image=self._logo, bg=C.CARD).pack(side="left", padx=(16, 10), pady=10)
+        titles = tk.Frame(header, bg=C.CARD)
         titles.pack(side="left")
-        tk.Label(titles, text="Where's My Brick?", bg="white", fg=TEXT, font=F["title"]).pack(anchor="w")
-        self.file_label = tk.Label(titles, text="No manual open", bg="white", fg=MUTED, font=F["small"])
+        tk.Label(titles, text="Where's My Brick?", bg=C.CARD, fg=C.TEXT, font=F["title"]).pack(anchor="w")
+        self.file_label = tk.Label(titles, text="No manual open", bg=C.CARD, fg=C.MUTED, font=F["small"])
         self.file_label.pack(anchor="w")
-        hb = tk.Frame(header, bg="white")
+        hb = tk.Frame(header, bg=C.CARD)
         hb.pack(side="right", padx=16)
+        ttk.Button(hb, text=self._ic("settings", "Settings"), style="Icon.TButton" if self.has_icons else "TButton",
+                   command=self.ask_settings).pack(side="right", padx=(8, 0))
         ttk.Button(hb, text=self._ic("add", "Add PDF…"), command=self.ask_add).pack(side="right", padx=(8, 0))
         ttk.Button(hb, text=self._ic("download", "Download set…"), command=self.ask_download).pack(side="right", padx=(8, 0))
         ttk.Button(hb, text=self._ic("open", "Open manual…"), style="Accent.TButton",
@@ -495,12 +799,12 @@ class App:
         # ---- status bar
         sbar = tk.Frame(self.root, bg=self.bg)
         sbar.pack(side="bottom", fill="x")
-        tk.Frame(self.root, bg=BORDER, height=1).pack(side="bottom", fill="x")
-        self.index_label = tk.Label(sbar, text="", bg=self.bg, fg=MUTED, font=F["small"])
+        tk.Frame(self.root, bg=C.BORDER, height=1).pack(side="bottom", fill="x")
+        self.index_label = tk.Label(sbar, text="", bg=self.bg, fg=C.MUTED, font=F["small"])
         self.index_label.pack(side="left", padx=(14, 8), pady=4)
         self.index_bar = ttk.Progressbar(sbar, mode="determinate", length=160)
         tk.Label(sbar, text="Tip: drag a box around a part · ←/→ change page · Ctrl+wheel zooms",
-                 bg=self.bg, fg=MUTED, font=F["small"]).pack(side="right", padx=14)
+                 bg=self.bg, fg=C.MUTED, font=F["small"]).pack(side="right", padx=14)
 
         body = tk.Frame(self.root, bg=self.bg)
         body.pack(fill="both", expand=True)
@@ -509,20 +813,20 @@ class App:
         side_wrap = tk.Frame(body, bg=self.bg, width=360)
         side_wrap.pack(side="right", fill="y")
         side_wrap.pack_propagate(False)
-        tk.Frame(body, bg=BORDER, width=1).pack(side="right", fill="y")
+        tk.Frame(body, bg=C.BORDER, width=1).pack(side="right", fill="y")
         side = ttk.Frame(side_wrap, padding=(16, 14, 16, 12))
         side.pack(fill="both", expand=True)
 
         ttk.Label(side, text="Selected part", style="Section.TLabel").pack(anchor="w")
-        card = tk.Frame(side, bg="white", highlightthickness=1, highlightbackground=BORDER)
+        card = tk.Frame(side, bg=C.CARD, highlightthickness=1, highlightbackground=C.BORDER)
         card.pack(fill="x", pady=(6, 0))
-        self.preview = tk.Label(card, bg="white", height=5, fg=MUTED, font=F["small"], justify="center",
+        self.preview = tk.Label(card, bg=C.CARD, height=5, fg=C.MUTED, font=F["small"], justify="center",
                                 text="Drag a box around a part on the page.\n"
                                      "The parts list (button above the page) works best.")
         self.preview.pack(fill="x", padx=10, pady=(10, 4), ipady=6)
-        self.part_label = tk.Label(card, text="", bg="white", fg=TEXT, font=F["semibold"], anchor="w")
+        self.part_label = tk.Label(card, text="", bg=C.CARD, fg=C.TEXT, font=F["semibold"], anchor="w")
         self.part_label.pack(fill="x", padx=12)
-        self.part_sub = tk.Label(card, text="", bg="white", fg=MUTED, font=F["small"], anchor="w")
+        self.part_sub = tk.Label(card, text="", bg=C.CARD, fg=C.MUTED, font=F["small"], anchor="w")
         self.part_sub.pack(fill="x", padx=12, pady=(0, 10))
 
         found = ttk.Frame(side)
@@ -543,15 +847,16 @@ class App:
         opts = ttk.Frame(side)
         opts.pack(side="bottom", fill="x", pady=(10, 0))
         ttk.Separator(opts).pack(fill="x", pady=(0, 6))
-        self.opts_hdr = tk.Label(opts, text="", bg=self.bg, fg=TEXT, font=F["section"], anchor="w", cursor="hand2")
+        self.opts_hdr = tk.Label(opts, text="", bg=self.bg, fg=C.TEXT, font=F["section"], anchor="w", cursor="hand2")
         self.opts_hdr.pack(fill="x")
         self.opts_hdr.bind("<Button-1>", lambda e: self._show_opts(not self._opts_open))
         self.opts_body = ttk.Frame(opts)
         opts = self.opts_body
-        self.colour_var = tk.BooleanVar(value=True)
+        self.colour_var = tk.BooleanVar(value=self.settings.same_colour)
+        self.colour_var.trace_add("write", lambda *_: self._save_search_opts())
         ttk.Checkbutton(opts, text="Same colour only", variable=self.colour_var,
                         style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton").pack(anchor="w", pady=(6, 2))
-        self.thr_var = tk.DoubleVar(value=finder.DEFAULT_THRESHOLD)
+        self.thr_var = tk.DoubleVar(value=self.settings.strictness)
         thr_row = ttk.Frame(opts)
         thr_row.pack(fill="x", pady=(4, 0))
         ttk.Label(thr_row, text="Strictness").pack(side="left")
@@ -582,7 +887,7 @@ class App:
         self.results_list.set_empty("Pages that use the part will show up here.")
 
         # ---- viewer
-        view = tk.Frame(body, bg=VIEW_BG)
+        view = tk.Frame(body, bg=C.VIEW_BG)
         view.pack(side="left", fill="both", expand=True)
         tb = ttk.Frame(view, padding=(10, 6))
         tb.pack(side="top", fill="x")
@@ -605,11 +910,11 @@ class App:
         ttk.Button(tb, text=self._ic("zoom_out", "−"), style="Icon.TButton",
                    command=lambda: self.set_zoom(0.8)).pack(side="right")
         ttk.Button(tb, text=self._ic("list", "Parts list"), command=self.goto_parts_list).pack(side="right", padx=(0, 14))
-        tk.Frame(view, bg=BORDER, height=1).pack(side="top", fill="x")
+        tk.Frame(view, bg=C.BORDER, height=1).pack(side="top", fill="x")
 
-        cf = tk.Frame(view, bg=VIEW_BG)
+        cf = tk.Frame(view, bg=C.VIEW_BG)
         cf.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(cf, bg=VIEW_BG, highlightthickness=0, cursor="crosshair")
+        self.canvas = tk.Canvas(cf, bg=C.VIEW_BG, highlightthickness=0, cursor="crosshair")
         vs = ttk.Scrollbar(cf, orient="vertical", command=self.canvas.yview)
         hs = ttk.Scrollbar(cf, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
@@ -640,7 +945,7 @@ class App:
         """Button text: icon + label (or just the icon for one-symbol labels)."""
         if not self.has_icons:
             return label
-        if len(label) <= 3 and name in ("prev", "next", "zoom_in", "zoom_out", "fit"):
+        if (len(label) <= 3 and name in ("prev", "next", "zoom_in", "zoom_out", "fit")) or name == "settings":
             return ICONS[name]
         return f"{ICONS[name]}  {label}"
 
@@ -650,16 +955,23 @@ class App:
 
     def _update_thr_label(self):
         self.thr_label.config(text=f"{self.thr_var.get() * 100:.0f}%")
+        self._save_search_opts()
+
+    def _save_search_opts(self):
+        if hasattr(self, "colour_var"):
+            self.settings.same_colour = bool(self.colour_var.get())
+        self.settings.strictness = round(float(self.thr_var.get()), 3)
 
     def _set_summary(self, found=None, expected=None, maybe=0, text=""):
         """The big 'N of M' number, coloured by how well it adds up."""
+        self._summary_args = (found, expected, maybe, text)
         if found is None:
-            self.big_num.config(text="–", foreground=TEXT)
+            self.big_num.config(text="–", foreground=C.TEXT)
             self.big_sub.config(text="")
         else:
             self.big_num.config(text=f"{found} of {expected}" if expected else f"{found}",
-                                foreground=(GOOD if expected and found == expected else
-                                            WARN if expected else TEXT))
+                                foreground=(C.GOOD if expected and found == expected else
+                                            C.WARN if expected else C.TEXT))
             sub = "pieces" if found != 1 else "piece"
             if maybe:
                 sub += f"  +{maybe} maybe"
@@ -678,6 +990,9 @@ class App:
 
     def ask_download(self):
         DownloadDialog(self)
+
+    def ask_settings(self):
+        SettingsDialog(self)
 
     def ask_add(self):
         if not self.books:
@@ -730,6 +1045,8 @@ class App:
                 if (self.books[b][0], i) == current:
                     start = g
         self.goto(start)
+        self.settings.last_files = [p for p, _ in books]
+        self.settings.save()
         self._start_index()
 
     # --------------------------------------------------------------- index
@@ -746,12 +1063,12 @@ class App:
         counts = [d.page_count for _, d in self.books]
         st = {"done": 0, "total": 1, "result": None, "error": None, "finished": False, "cancel": False}
         self._index_state = st
-        workers = max(1, min(8, (os.cpu_count() or 2) - 1))
+        workers = self.settings.worker_count
 
         def run():
             try:
                 st["result"] = manual_index.load_or_build(
-                    paths, CACHE_DIR, workers=workers, page_counts=counts,
+                    paths, cfg.CACHE_DIR, workers=workers, page_counts=counts,
                     progress=lambda d, n: st.update(done=d, total=n),
                     cancelled=lambda: st["cancel"])
             except Exception as e:
@@ -759,7 +1076,7 @@ class App:
             st["finished"] = True
 
         threading.Thread(target=run, daemon=True).start()
-        self.index_label.config(text="Reading the manual…", fg=MUTED)
+        self._set_index_msg("Reading the manual…")
         self.index_bar.pack(side="left", pady=4)
         self.index_bar.config(value=0, maximum=100)
         self.root.after(150, lambda: self._poll_index(gen))
@@ -770,22 +1087,22 @@ class App:
         st = self._index_state
         if not st["finished"]:
             pct = int(100 * st["done"] / max(st["total"], 1))
-            self.index_label.config(text=f"Reading the manual (only needed once)… {pct}%")
+            self._set_index_msg(f"Reading the manual (only needed once)… {pct}%")
             self.index_bar.config(value=pct)
             self.root.after(200, lambda: self._poll_index(gen))
             return
         self.index_bar.pack_forget()
         idx = st["result"]
         if st["error"] or idx is None:
-            self.index_label.config(text="● Couldn't read the parts boxes; using picture search", fg=WARN)
+            self._set_index_msg("● Couldn't read the parts boxes; using picture search", "WARN")
         elif not idx.plist or not idx.steps:
-            self.index_label.config(text="● No text parts list in this manual; using picture search", fg=WARN)
+            self._set_index_msg("● No text parts list in this manual; using picture search", "WARN")
         else:
             self.index = idx
             self.thr_hint.config(text=self.THR_HINT_INDEX)
             self._show_opts(False)
-            self.index_label.config(text=f"● Manual ready: {len(idx.steps)} parts-box entries "
-                                         f"matched to {len(idx.plist)} parts", fg=GOOD)
+            self._set_index_msg(f"● Manual ready: {len(idx.steps)} parts-box entries "
+                                f"matched to {len(idx.plist)} parts", "GOOD")
             if self.template is not None and self.template.source_rect and self.query is None:
                 self._resolve_selection(self.template.source_rect)
 
@@ -839,8 +1156,8 @@ class App:
         self._empty_logo = ImageTk.PhotoImage(brick_image(96))
         c.create_image(w // 2, h // 2 - 90, image=self._empty_logo)
         c.create_text(w // 2, h // 2 + 5, text="Open a LEGO instruction manual",
-                      font=self.fonts["title"], fill=TEXT)
-        c.create_text(w // 2, h // 2 + 38, fill=MUTED, font=self.fonts["body"], justify="center",
+                      font=self.fonts["title"], fill=C.TEXT)
+        c.create_text(w // 2, h // 2 + 38, fill=C.MUTED, font=self.fonts["body"], justify="center",
                       text="A PDF from lego.com. For a set with several books, select all of them.")
         row = ttk.Frame(c)
         ttk.Button(row, text=self._ic("open", "Open manual…"), style="Accent.TButton",
@@ -875,7 +1192,7 @@ class App:
         self.ox = max(margin, (self.canvas.winfo_width() - pix.w) // 2)
         self.oy = max(margin, (self.canvas.winfo_height() - pix.h) // 2) if self.zoom is None else margin
         ox, oy = self.ox, self.oy
-        c.create_rectangle(ox + 3, oy + 4, ox + pix.w + 3, oy + pix.h + 4, fill=SHADOW, outline="")
+        c.create_rectangle(ox + 3, oy + 4, ox + pix.w + 3, oy + pix.h + 4, fill=C.SHADOW, outline="")
         c.create_image(ox, oy, anchor="nw", image=self._img)
         c.configure(scrollregion=(0, 0, pix.w + ox + margin, pix.h + oy + margin))
         self.page_var.set(str(self.page + 1))
@@ -886,7 +1203,7 @@ class App:
         if t and t.source_doc == self.books[b][0] and t.source_page == local and t.source_rect:
             x0, y0, x1, y1 = t.source_rect
             c.create_rectangle(ox + x0 * z, oy + y0 * z, ox + x1 * z, oy + y1 * z,
-                               outline=ACCENT, width=2, dash=(6, 3))
+                               outline=C.ACCENT, width=2, dash=(6, 3))
         # keep the result list in step with the page shown
         self.results_list.select(self.page if self.page in self.result_pages else None)
 
@@ -895,7 +1212,7 @@ class App:
         over = Image.new("RGBA", img.size, (0, 0, 0, 0))
         d = ImageDraw.Draw(over)
         for h in hits:
-            col = MAYBE if h.maybe else HIT
+            col = C.MAYBE if h.maybe else C.HIT
             p = 5
             box = (h.x * z - p, h.y * z - p, (h.x + h.w) * z + p, (h.y + h.h) * z + p)
             d.rounded_rectangle(box, radius=8, fill=(*col, 38), outline=(*col, 255), width=3)
@@ -913,7 +1230,7 @@ class App:
         if not self.pages:
             return
         x, y = self.canvas.canvasx(e.x), self.canvas.canvasy(e.y)
-        self._drag = (x, y, self.canvas.create_rectangle(x, y, x, y, outline=ACCENT, width=2, dash=(6, 3)))
+        self._drag = (x, y, self.canvas.create_rectangle(x, y, x, y, outline=C.ACCENT, width=2, dash=(6, 3)))
 
     def _drag_move(self, e):
         if self._drag:
@@ -1019,7 +1336,7 @@ class App:
         self.results.clear()
         self._refresh_results()
         n_pages = len(self.pages)
-        n_workers = max(1, min(8, (os.cpu_count() or 2) - 1, n_pages))
+        n_workers = max(1, min(self.settings.worker_count, n_pages))
         self.q = mp.Queue()
         items = [(g, b, i) for g, (b, i) in enumerate(self.pages)]
         paths = [p for p, _ in self.books]
@@ -1201,16 +1518,68 @@ class App:
         self.stop_search()
         if self._index_state:
             self._index_state["cancel"] = True
+        self.settings.geometry = "zoomed" if self.root.state() == "zoomed" else self.root.geometry()
+        self.settings.save()
         self.root.destroy()
+
+
+def selftest(out_path, pdfs):
+    """Check a build works: theme, manual reading and picture search (both use
+    worker processes). Writes a JSON report to out_path. Used after building the .exe."""
+    import json
+    import tempfile
+    import time
+    report = {"version": cfg.VERSION, "frozen": cfg.FROZEN, "data_dir": cfg.DATA_DIR}
+    try:
+        root = tk.Tk()
+        if sv_ttk:
+            sv_ttk.set_theme("dark")
+        report["theme"] = ttk.Style().theme_use()
+        root.destroy()
+        t = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = manual_index.load_or_build(pdfs, tmp, workers=4)
+        report["index"] = {"entries": len(idx.steps), "parts": len(idx.plist), "seconds": round(time.time() - t, 1)}
+        j = next((k for k, pe in enumerate(idx.plist) if idx.uses(k)), None)
+        if j is not None:
+            pe = idx.plist[j]
+            doc = pymupdf.open(pdfs[pe.book])
+            tpl = finder.template_from_pdf(doc, pe.page, pe.box, doc_id=pdfs[pe.book])
+            q = mp.Queue()
+            items = [(i, 0, i) for i in range(min(pymupdf.open(pdfs[0]).page_count, 12))]
+            t = time.time()
+            p = mp.Process(target=_search_worker, args=([pdfs[0]], items, tpl, 0.9, True, q), daemon=True)
+            p.start()
+            hits = ticks = 0
+            while True:
+                kind, data = q.get(timeout=120)
+                hits += kind == "hit"
+                ticks += kind == "tick"
+                if kind == "error":
+                    report["search_error"] = data
+                if kind == "done":
+                    break
+            p.join(10)
+            report["picture_search"] = {"pages": ticks, "pages_with_hits": hits, "seconds": round(time.time() - t, 1)}
+        report["ok"] = True
+    except Exception as e:
+        import traceback
+        report["ok"] = False
+        report["error"] = traceback.format_exc()
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
 
 
 def main():
     mp.freeze_support()
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+        selftest(sys.argv[2], sys.argv[3:])
+        return
     if sys.platform == "win32":
         try:  # crisp rendering on high-DPI screens
             import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("wheresmybrick")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(cfg.APP_ID)
         except Exception:
             pass
     root = tk.Tk()
