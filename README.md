@@ -194,7 +194,13 @@ compared with its parts list (about 1.29× in every set tested). The app works
 out that scale and uses it to tell apart parts that differ only in size, like
 a 1×2 and a 2×4 tile.
 
-The parts list quantities are used as a check: when a part is found more
+Look-alikes get a closer look. A manual prints the same piece almost
+identically every time, so identical pictures are grouped and matched
+together. Two similar parts are then compared only where they differ, such as
+the one pin hole more. And the whole group has to fit the parts list: 400
+times the same pin can't be a part the list has 20 of.
+
+The parts list quantities are also used as a check: when a part is found more
 often than the list says and a look-alike less often, the doubtful entries
 are marked **maybe** for both instead of guessing.
 
@@ -203,21 +209,21 @@ quantity). The settings were only tuned on the first two:
 
 | Set | Different pieces | Exact |
 |---|---|---|
-| 9515 (Star Wars, 2012) | 234 | 80% |
+| 9515 (Star Wars, 2012) | 234 | 81% |
 | 42115 (Technic, 2020) | 292 | 79% |
-| 41395 (Friends, 2020) | 282 | 89% |
-| 76139 (Batman, 2019) | 495 | 84% |
-| 60215 (City, 2019) | 204 | 83% |
-| 21034 (Architecture, 2017) | 98 | 83% |
-| 7965 (Star Wars, 2011) | 249 | 82% |
-| 10497 (Icons, 2022) | 277 | 75% |
+| 41395 (Friends, 2020) | 282 | 90% |
+| 76139 (Batman, 2019) | 495 | 87% |
+| 60215 (City, 2019) | 204 | 87% |
+| 21034 (Architecture, 2017) | 98 | 85% |
+| 7965 (Star Wars, 2011) | 249 | 85% |
+| 10497 (Icons, 2022) | 277 | 77% |
 
 `evaluate.py` measures this again: put each set's PDFs in a folder of its own
 under `testset` and run `.venv\Scripts\python evaluate.py`.
 `make_examples.py` then collects matching picture pairs, for anyone who wants
 to train a better matcher.
 
-Most of what's left on 9515 are minifigure parts (30 of the 47): the manual
+Most of what's left on 9515 are minifigure parts (30 of the 44): the manual
 shows minifigures already built, without a parts box, so there's nothing to
 find. The app says so for those parts ("Minifig part, shown built"). Other
 weak spots: pieces drawn very differently in the steps than in the parts

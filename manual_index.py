@@ -360,7 +360,7 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
-CACHE_VERSION = 10
+CACHE_VERSION = 11
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -
@@ -603,7 +603,7 @@ def _pairs_job(steps):
 
 def _mirror_job(items):
     """Second pass: left/right versions of a part look alike, so check the best few
-    mirrored. items: [(step entry, candidates best first)]. Returns the top 3 each."""
+    mirrored. items: [(step entry, candidates best first)]."""
     res = []
     for s, cands in items:
         sf, top = Feat(s), []
@@ -612,9 +612,195 @@ def _mirror_job(items):
             if g > MIRROR_MARGIN:
                 sc -= W_MIRROR * (g - MIRROR_MARGIN)
             top.append((sc, j))
+        top += cands[MIRROR_TOP:MIRROR_TOP + 4]
         top.sort(reverse=True)
-        res.append(top[:3])
+        res.append(top)
     return res
+
+
+# ------------------------------------------------------------------ look-alikes
+
+# A manual prints the same piece almost identically every time, so identical step
+# pictures are grouped and matched together. Two look-alike parts are then compared
+# only where they differ, and the group's total must fit the parts list: 400 times
+# the same pin can't be the axle the list has 20 of.
+SAME_PICTURE = 8.0            # mean Lab difference; the same part is 2-11, others 16+
+NEAR = 0.30                   # candidates this close to the best are compared in detail
+W_DUEL = 0.3
+DUEL_AGAINST = -0.1           # a piece whose own picture says this leaves its group
+MIN_SURE = 0.5                # poorer matches never go from "maybe" to sure
+_GREY = (128, 128, 128)
+
+
+def _tight(e: Entry, size=None, sigma=0.8) -> tuple:
+    """The entry's picture cut to its outline, as (Lab image, mask); grey outside."""
+    ys, xs = np.nonzero(e.mask)
+    if not len(ys):
+        return np.full((4, 4, 3), 128, np.float32), np.zeros((4, 4), bool)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    im, m = e.image[y0:y1, x0:x1], e.mask[y0:y1, x0:x1]
+    if size:
+        im = cv2.resize(im, size, interpolation=cv2.INTER_AREA if size[0] < im.shape[1] else cv2.INTER_LINEAR)
+        m = cv2.resize(m, size, interpolation=cv2.INTER_NEAREST)
+    lab = cv2.cvtColor(cv2.GaussianBlur(im, (0, 0), sigma), cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab[m == 0] = _GREY
+    return lab, m > 0
+
+
+def _picture_diff(a, b) -> float:
+    """Mean colour difference of two pictures of nearly the same size."""
+    (x, mx), (y, my) = a, b
+    h, w = max(x.shape[0], y.shape[0]) + 2, max(x.shape[1], y.shape[1]) + 2
+    X, MX = np.full((h, w, 3), 128, np.float32), np.zeros((h, w), bool)
+    X[1:1 + x.shape[0], 1:1 + x.shape[1]], MX[1:1 + x.shape[0], 1:1 + x.shape[1]] = x, mx
+    best = 1e9
+    for dy in range(h - y.shape[0] + 1):
+        for dx in range(w - y.shape[1] + 1):
+            Y, U = np.full((h, w, 3), 128, np.float32), MX.copy()
+            Y[dy:dy + y.shape[0], dx:dx + y.shape[1]] = y
+            U[dy:dy + y.shape[0], dx:dx + y.shape[1]] |= my
+            best = min(best, float(np.abs(X - Y).sum(2)[U].mean()))
+    return best
+
+
+def _group_job(steps) -> list:
+    """Groups of step entries (as indices) that show the same picture."""
+    groups, reps, size, mean = [], [], np.zeros((len(steps), 2)), np.zeros((len(steps), 3))
+    for i, e in enumerate(steps):
+        t = _tight(e, sigma=0.6)
+        sz, mn = np.array(t[0].shape[:2]), t[0][t[1]].mean(0) if t[1].any() else np.zeros(3)
+        k = len(reps)
+        near = np.nonzero((np.abs(size[:k] - sz).max(1) <= 2) & (np.abs(mean[:k] - mn).max(1) < SAME_PICTURE))[0]
+        d, g = min(((_picture_diff(reps[g], t), g) for g in near), default=(1e9, -1))
+        if d < SAME_PICTURE:
+            groups[g].append(i)
+        else:
+            size[k], mean[k] = sz, mn
+            reps.append(t)
+            groups.append([i])
+    return groups
+
+
+def _place(step: np.ndarray, part: Entry, scale: float) -> tuple:
+    """The part's picture at the step's drawing scale, put where it fits best."""
+    ys, xs = np.nonzero(part.mask)
+    k = np.exp(scale)
+    p = _tight(part, (max(4, round((np.ptp(xs) + 1) * k)), max(4, round((np.ptp(ys) + 1) * k))))[0]
+    (H, W), (h, w), pad = step.shape[:2], p.shape[:2], 6
+    big = np.full((max(H, h) + 2 * pad, max(W, w) + 2 * pad, 3), 128, np.float32)
+    big[pad:pad + H, pad:pad + W] = step
+    x, y = cv2.minMaxLoc(cv2.matchTemplate(big, p, cv2.TM_SQDIFF))[2]
+    out = np.full(big.shape, 128, np.float32)
+    out[y:y + h, x:x + w] = p
+    return big, out
+
+
+def _duel_job(args) -> list:
+    """For (step entry, [part, ...]): {(a, b): v}, judged only where a and b differ.
+    v > 0: it looks like a, v < 0: like b, about +-0.3 when clear."""
+    plist, scale, items = args
+    res = []
+    for e, parts in items:
+        s, out = _tight(e)[0], {}
+        placed = {j: _place(s, plist[j], scale) for j in parts}
+        for n, a in enumerate(parts):
+            for b in parts[n + 1:]:
+                h = max(placed[a][0].shape[0], placed[b][0].shape[0])
+                w = max(placed[a][0].shape[1], placed[b][0].shape[1])
+                S, A, B = (cv2.copyMakeBorder(z, 0, h - z.shape[0], 0, w - z.shape[1], cv2.BORDER_CONSTANT, value=_GREY)
+                           for z in (placed[a][0], placed[a][1], placed[b][1]))
+                d = A - B
+                n2 = float((d * d).sum())
+                out[(a, b)] = float(((S - (A + B) / 2) * d).sum() / n2) if n2 > 1 else 0.0
+        res.append(out)
+    return res
+
+
+def _group_scores(members, cands) -> list:
+    """Candidates of a group: the median score of each part, best first."""
+    v: dict = {}
+    for i in members:
+        for sc, j in cands[i]:
+            v.setdefault(j, []).append(sc)
+    return sorted(((float(np.median(x)), j) for j, x in v.items() if len(x) >= 0.6 * len(members)), reverse=True)
+
+
+def _near(ranked) -> list:
+    return [j for sc, j in ranked[:5] if ranked[0][0] - sc < NEAR]
+
+
+def _duel(d: dict, a: int, b: int) -> float:
+    return d[(a, b)] if (a, b) in d else -d.get((b, a), 0.0)
+
+
+def _rank(members, ranked, duels) -> list:
+    """Re-rank a group's near candidates with their duels: [(score, part)] best first."""
+    near = _near(ranked)
+    score = {j: sc for sc, j in ranked}
+
+    def lead(a, b):
+        return score[a] - score[b] + W_DUEL * float(np.median([_duel(duels[i], a, b) for i in members]))
+    a = ranked[0][1]
+    for _ in range(4):
+        worst = min(((lead(a, b), b) for b in near if b != a), default=(0.0, a))
+        if worst[0] >= 0:
+            break
+        a = worst[1]
+    rest = [(score[a] - max(0.0, lead(a, b)), b) if b in near else (min(score[a], sc), b)
+            for sc, b in ranked if b != a]
+    return [(score[a], a)] + sorted(rest, reverse=True)
+
+
+def resolve_lookalikes(steps, plist, cands, groups, duels) -> list:
+    """New candidates per step entry, from its group, the duels and the quantities."""
+    ranked = []                       # (members, [(score, part)] best first)
+    for g in groups:
+        r = _group_scores(g, cands)
+        if not r:
+            ranked += [([i], cands[i]) for i in g]
+            continue
+        r2 = _rank(g, r, duels)
+        near = _near(r)
+        # a printed tile among plain ones: its own picture disagrees with the group
+        odd = [i for i in g if len(g) > 1 and any(_duel(duels[i], r2[0][1], b) < DUEL_AGAINST
+                                                  for b in near if b != r2[0][1])]
+        ranked += [([i], _rank([i], cands[i], duels)) for i in odd if cands[i]]
+        if len(odd) < len(g):
+            ranked.append(([i for i in g if i not in odd], r2))
+    # quantities: a doubtful group can only be a part with enough pieces left
+    total = [sum(steps[i].count for i in g) for g, _ in ranked]
+    used: dict = {}
+    doubtful = []
+    for k, (g, r) in enumerate(ranked):
+        if r and (len(r) < 2 or r[0][0] - r[1][0] >= MAYBE_MARGIN):
+            used[r[0][1]] = used.get(r[0][1], 0) + total[k]
+        elif r:
+            doubtful.append(k)
+    for k in sorted(doubtful, key=lambda k: -total[k]):
+        g, r = ranked[k]
+        top = r[0][0]
+        if top < MIN_SURE:
+            continue
+        close = [j for sc, j in r if top - sc < MAYBE_MARGIN]
+        for free in (used, {}):       # with what's left; else with the whole quantity
+            fit = [j for j in close if free.get(j, 0) + total[k] <= plist[j].count]
+            if fit:
+                break
+        if len(fit) == 1:
+            j = fit[0]
+            used[j] = used.get(j, 0) + total[k]
+            ranked[k] = (g, [(top, j)] + sorted(((min(sc, top - CHECK_GAP), q) for sc, q in r if q != j), reverse=True))
+    out = [[] for _ in steps]
+    for g, r in ranked:
+        poor = r and r[0][0] < MIN_SURE
+        for i in g:
+            c = cands[i]
+            # a poor match that was a near-tie stays one
+            if poor and len(c) > 1 and c[0][0] - c[1][0] < MAYBE_MARGIN:
+                out[i] = c[:3]
+            else:
+                out[i] = r[:3]
+    return out
 
 
 def cache_path(paths: list, cache_dir: str) -> str:
@@ -668,6 +854,18 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
             cands = []
             for f in [ex.submit(_mirror_job, items[i:i + 24]) for i in range(0, len(items), 24)]:
                 cands += f.result()
+            if scale is not None:
+                groups = ex.submit(_group_job, steps).result()
+                near = [[] for _ in steps]
+                for g in groups:
+                    shared = _near(_group_scores(g, cands))
+                    for i in g:
+                        near[i] = list(dict.fromkeys(shared + _near(cands[i])))
+                items, duels = list(zip(steps, near)), []
+                for f in [ex.submit(_duel_job, (plist, scale, items[i:i + 100])) for i in range(0, len(items), 100)]:
+                    duels += f.result()
+                cands = resolve_lookalikes(steps, plist, cands, groups, duels)
+            cands = [c[:3] for c in cands]
             if progress:
                 progress(2 * len(jobs), 2 * len(jobs))
     for e in steps:          # step crops aren't needed after matching
