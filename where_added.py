@@ -7,9 +7,10 @@ pieces went. Within the changed area, each piece of the step's parts box is
 looked for by its colour.
 
 When the view turned or zoomed, a sub-build starts, or too much changed at once,
-nothing is returned: no box is better than a wrong one. Tested on 9515 book 1:
-about 65% of step changes are usable, and a box shown is right about 87% of the
-time.
+nothing is returned: no box is better than a wrong one. Tested on eight sets:
+10-25% of the pieces get a box, and in samples checked by eye about 5 in 6 boxes
+were right. Manuals differ in page, parts box and callout colours, so nothing here
+assumes a colour.
 """
 
 from __future__ import annotations
@@ -45,28 +46,83 @@ def _fill_holes(m):
     return m | cv2.bitwise_not(f)
 
 
-def _model_mask(img: np.ndarray, page: pymupdf.Page) -> np.ndarray:
-    """Pixels that belong to drawings (not the light page background, text,
-    parts boxes or sub-build callouts)."""
-    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    edges = cv2.Canny(cv2.GaussianBlur(g, (3, 3), 0), 60, 140) > 0
-    m = ((g < 110) | (hsv[..., 1] > 70) | edges).astype(np.uint8) * 255
-    b, gg, r = (img[..., k].astype(int) for k in range(3))
-    boxes = [
-        (b > 200) & (gg > 200) & (r < 215) & (b - r > 25),            # parts box (light blue)
-        (r > 235) & (gg > 215) & (b < 215) & (r - b > 30),            # callout (cream)
-        (gg > 215) & (gg - r > 12) & (gg - b > 8) & (r > 170),         # callout (light green)
-    ]
-    for k, sel in enumerate(boxes):
-        sel = sel.astype(np.uint8)
-        if k:   # callouts: drop their thin leader lines, which run down to the model
-            sel = cv2.morphologyEx(sel, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
-        n, _, st, _ = cv2.connectedComponentsWithStats(sel)
+def _layout(lab: np.ndarray) -> tuple:
+    """(background colour in Lab, panels) of a page. The panels are found first: on a
+    textured page a big callout can cover more area than any one shade of the page."""
+    found = _panels(lab)
+    free = np.ones(lab.shape[:2], bool)
+    for (x, y, w, h), _ in found:
+        free[y:y + h, x:x + w] = False
+    px = lab[::3, ::3][free[::3, ::3]]
+    if len(px) < 500:
+        px = lab[::3, ::3].reshape(-1, 3)
+    q = (px / 8).astype(np.int32)
+    keys = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
+    vals, counts = np.unique(keys, return_counts=True)
+    bg = np.median(px[keys == vals[counts.argmax()]], axis=0)
+    # a big area in the page's own colour is a framed step, not a panel
+    size = lab.shape[0] * lab.shape[1]
+    return bg, [box for box, col in found if np.abs(col - bg).max() >= 8 or box[2] * box[3] <= 0.2 * size]
+
+
+def _panels(lab: np.ndarray) -> list:
+    """Parts boxes and sub-build callouts: flat areas with straight, upright sides.
+    (The model is drawn at an angle, so its faces never look like that.)
+    Returns [(box, colour)]."""
+    lab = lab[::2, ::2]                              # half size is plenty
+    H, W = lab.shape[:2]
+    small = lab[::2, ::2].reshape(-1, 3)
+    q = (small / 6).astype(np.int32)
+    keys = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
+    vals, counts = np.unique(keys, return_counts=True)
+    out, seen = [], []
+    for v in vals[np.argsort(-counts)][:30]:
+        col = np.median(small[keys == v], axis=0)
+        if (keys == v).mean() < 0.003 or any(np.abs(col - c).max() < 4 for c in seen):
+            continue
+        seen.append(col)
+        sel = (np.abs(lab - col).max(axis=2) < 7).astype(np.uint8)
+        # drop thin lines: a callout's pointer has the callout's colour
+        sel = cv2.morphologyEx(sel, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        n, comp, st, _ = cv2.connectedComponentsWithStats(sel, connectivity=4)
         for c in range(1, n):
-            x, y, w, h, a = st[c]
-            if a > 400 and (k == 0 or (a > 2000 and a > 0.5 * w * h)):
-                m[max(0, y - 6):y + h + 6, max(0, x - 6):x + w + 6] = 0
+            x, y, w, h, area = st[c]
+            if w < 20 or h < 15 or area < 0.3 * w * h or w * h > 0.6 * W * H \
+                    or min(x, y, W - x - w, H - y - h) < 2:
+                continue
+            own = comp[y:y + h, x:x + w] == c
+            r = min(7, w // 5, h // 5)              # rounded corners
+            sides = (own[:3, r:w - r].any(0).mean(), own[-3:, r:w - r].any(0).mean(),
+                     own[r:h - r, :3].any(1).mean(), own[r:h - r, -3:].any(1).mean())
+            if min(sides) > 0.8:
+                out.append(((2 * x, 2 * y, 2 * w, 2 * h), col))
+    return out
+
+
+def _is_turn_icon(img: np.ndarray, box) -> bool:
+    """The "turn the model" sign: a small square panel with two arrows, which looks
+    the same upside down."""
+    x, y, w, h = box
+    if not (22 * Z < w < 60 * Z and 0.8 < w / h < 1.25):
+        return False
+    g = cv2.cvtColor(img[y + 4:y + h - 4, x + 4:x + w - 4], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    g = cv2.GaussianBlur(g, (0, 0), 1.5)
+    a, b = g - g.mean(), cv2.flip(g, -1) - g.mean()
+    d = float((a * a).sum())
+    return d > 100 * g.size and float((a * b).sum()) / d > 0.75
+
+
+def _model_mask(img: np.ndarray, page: pymupdf.Page, entries, lab, bg, panels) -> np.ndarray:
+    """Pixels that belong to drawings (not the page background, text, parts boxes
+    or sub-build callouts). Colours differ per manual, so they are measured."""
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(g, (3, 3), 0), 60, 140) > 0
+    m = ((np.sqrt(((lab - bg) ** 2).sum(2)) > 34) | edges).astype(np.uint8) * 255
+    for x, y, w, h in panels:
+        m[max(0, y - 6):y + h + 6, max(0, x - 6):x + w + 6] = 0
+    for e in entries:            # the parts box pictures themselves, in any case
+        x0, y0, x1, y1 = (int(v * Z) for v in e.box)
+        m[max(0, y0 - 6):y1 + 6, max(0, x0 - 6):x1 + 6] = 0
     for w in page.get_text("words"):
         x0, y0, x1, y1 = (int(v * Z) for v in w[:4])
         m[max(0, y0 - 3):y1 + 3, max(0, x0 - 3):x1 + 3] = 0
@@ -84,6 +140,7 @@ class WhereAdded:
         self._docs = {}
         self._lock = threading.Lock()
         self._pages = {}                  # (book, page) -> (img, mask, numbers)
+        self._turns = {}                  # (book, page) -> "turn the model" signs (px)
         self._num_size = {}               # book -> font size of step numbers
         self._by_page = {}
         for e in entries:
@@ -97,14 +154,19 @@ class WhereAdded:
         return self._docs[book]
 
     def _step_size(self, book):
-        """Font size of the step numbers: the most common big number size."""
+        """Font size of the step numbers: the big number size that counts up most
+        steadily over the pages with parts boxes."""
         if book not in self._num_size:
-            doc, sizes = self._doc(book), Counter()
-            for i in range(0, min(doc.page_count, 60)):
-                for _, size, _ in self._numbers(doc[i], None):
-                    if size >= 18:
-                        sizes[round(size)] += 1
-            self._num_size[book] = sizes.most_common(1)[0][0] if sizes else None
+            doc, seen = self._doc(book), {}
+            pages = sorted(i for b, i in self._by_page if b == book)
+            k = max(0, len(pages) // 2 - 40)
+            for i in pages[k:k + 80]:
+                for n, size, _ in self._numbers(doc[i], None):
+                    if size >= 14:
+                        seen.setdefault(round(size), set()).add(n)
+            runs = {z: sum(n + 1 in ns for n in ns) for z, ns in seen.items()}
+            best = max(runs, key=lambda z: (runs[z], z)) if runs else None
+            self._num_size[book] = best if best and runs[best] else None
         return self._num_size[book]
 
     @staticmethod
@@ -113,7 +175,7 @@ class WhereAdded:
         for b in page.get_text("dict")["blocks"]:
             for line in b.get("lines", []):
                 for s in line["spans"]:
-                    if NUM_RE.match(s["text"].strip()) and (size is None or abs(s["size"] - size) < 1):
+                    if NUM_RE.match(s["text"].strip()) and (size is None or abs(s["size"] - size) < 1.01):
                         out.append((int(s["text"]), s["size"], s["bbox"]))
         return out
 
@@ -124,7 +186,10 @@ class WhereAdded:
             size = self._step_size(book)
             nums = [(n, bb) for n, _, bb in self._numbers(page, size)] if size else []
             img = _render(page)
-            self._pages[key] = (img, _model_mask(img, page), nums)
+            lab = _lab(img)
+            bg, panels = _layout(lab)
+            self._pages[key] = (img, _model_mask(img, page, self._by_page.get(key, ()), lab, bg, panels), nums)
+            self._turns[key] = [p for p in panels if _is_turn_icon(img, p)]
             if len(self._pages) > 8:          # keep memory small
                 self._pages.pop(next(iter(self._pages)))
         return self._pages[key]
@@ -161,27 +226,28 @@ class WhereAdded:
     @staticmethod
     def _align(prev_m, cur_m):
         """Best scale + shift of the previous picture inside the current one."""
-        pe = cv2.GaussianBlur(prev_m, (0, 0), 2).astype(np.float32)
-        ce = cv2.GaussianBlur(cur_m, (0, 0), 2).astype(np.float32)
+        half = lambda m: cv2.resize(cv2.GaussianBlur(m, (0, 0), 2), None, fx=0.5, fy=0.5,
+                                    interpolation=cv2.INTER_AREA).astype(np.float32)
+        pe, ce = half(prev_m), half(cur_m)          # half size: several times faster
         best = None
         for s in (0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.3):
             t = cv2.resize(pe, None, fx=s, fy=s)
-            if t.shape[0] >= ce.shape[0] + 200 or t.shape[1] >= ce.shape[1] + 200:
+            if t.shape[0] >= ce.shape[0] + 100 or t.shape[1] >= ce.shape[1] + 100:
                 continue
-            pad = 120
+            pad = 60
             big = cv2.copyMakeBorder(ce, pad + t.shape[0], pad + t.shape[0], pad + t.shape[1],
                                      pad + t.shape[1], cv2.BORDER_CONSTANT, 0)
             r = cv2.matchTemplate(big, t, cv2.TM_CCORR_NORMED)
             _, v, _, loc = cv2.minMaxLoc(r)
             if best is None or v > best[0]:
-                best = (v, s, loc[0] - pad - t.shape[1], loc[1] - pad - t.shape[0])
+                best = (v, s, 2 * (loc[0] - pad - t.shape[1]), 2 * (loc[1] - pad - t.shape[0]))
         return best
 
     @staticmethod
     def _changed(P_img, C_img, P_m, C_m, s, dx, dy):
         H, W = C_m.shape
         M = np.float32([[s, 0, dx], [0, s, dy]])
-        wp = cv2.warpAffine(P_img, M, (W, H), borderValue=(255, 255, 255))
+        wp = cv2.warpAffine(P_img, M, (W, H), borderValue=tuple(float(v) for v in np.median(C_img[C_m == 0], axis=0)) if (C_m == 0).any() else 0)
         closed = lambda m: _fill_holes(cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8)))
         support = closed(C_m) & cv2.dilate(cv2.warpAffine(closed(P_m), M, (W, H)), np.ones((61, 61), np.uint8))
         a, b = _lab(cv2.GaussianBlur(C_img, (3, 3), 0)), _lab(cv2.GaussianBlur(wp, (3, 3), 0))
@@ -208,29 +274,38 @@ class WhereAdded:
         x0, y0, x1, y1 = (int(round(v * Z)) for v in e.box)
         crop = page_img[max(0, y0):y1, max(0, x0):x1]
         if crop.size == 0:
-            return None, 0
+            return None, 0, (1, 1)
         lab = _lab(crop)
         border = np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])
         bg = np.median(border, axis=0)                     # the parts box's light blue
         piece = np.sqrt(((lab - bg) ** 2).sum(2)) > 22
         px = lab[piece]
         if len(px) < 10:
-            return None, 0
+            return None, 0, (1, 1)
         L = px[:, 0]
-        return np.median(px[L <= np.percentile(L, 85)], axis=0), int(piece.sum())   # without stud highlights
+        return np.median(px[L <= np.percentile(L, 85)], axis=0), int(piece.sum()), crop.shape[:2]   # without stud highlights
 
     def _candidates(self, C_img, changed, e, scale, page_img):
         """Spots in the changed area with the piece's colour: (expected size, [(box, size)])."""
-        col, area = self._piece(page_img, e)
+        col, area, (ph, pw) = self._piece(page_img, e)
         if col is None:
             return 0, []
         d = np.sqrt((((_lab(C_img) - col) / np.float32([1.8, 1, 1])) ** 2).sum(2))
-        m = ((d < COLOUR_TOL) & (changed > 0)).astype(np.uint8) * 255
+        raw = (d < COLOUR_TOL) & (changed > 0)
+        m = raw.astype(np.uint8) * 255
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-        n, _, st, _ = cv2.connectedComponentsWithStats(m)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+        filled = np.bincount(lab[raw], minlength=n)       # pixels that really have the colour
+        longer = max(ph, pw) / max(1, min(ph, pw)) * 2.2   # an arrow's shaft is much thinner
         expected = area * scale * scale
         return expected, [(tuple(st[c][:4]), int(st[c][2] * st[c][3])) for c in range(1, n)
-                          if st[c][4] >= 120 and st[c][2] * st[c][3] >= 0.25 * expected]
+                          if st[c][4] >= 120 and st[c][2] * st[c][3] >= 0.25 * expected
+                          and min(st[c][2], st[c][3]) >= 0.35 * scale * min(ph, pw)       # slivers
+                          and max(st[c][2], st[c][3]) <= longer * min(st[c][2], st[c][3])
+                          and filled[c] >= 0.12 * expected
+                          # black outlines of a light piece aren't a dark piece
+                          and filled[c] >= 0.25 * area / (ph * pw) * st[c][2] * st[c][3]
+                          and np.hypot(st[c][2], st[c][3]) >= 0.45 * scale * np.hypot(ph, pw)]
 
     @staticmethod
     def _assign(ents, cands):
@@ -266,6 +341,15 @@ class WhereAdded:
                 out.append(e)
         return out
 
+    def _turned(self, book, i, n, nums):
+        """Does step n tell you to turn the model? Then the pictures don't compare."""
+        def dist(bb, x, y):
+            nx, ny = bb[0] * Z, bb[1] * Z
+            return np.hypot(x - nx, y - ny) if x >= nx - 20 and y >= ny - 60 else 1e9
+        mine = next(bb for k, bb in nums if k == n)
+        return any(dist(mine, x, y) < 1e9 and all(dist(mine, x, y) <= dist(bb, x, y) for k, bb in nums if k != n)
+                   for x, y, _, _ in self._turns.get((book, i), []))
+
     def _previous(self, book, i, n):
         for j in (i, i - 1, i - 2):
             if j >= 0 and any(k == n - 1 for k, _ in self._page(book, j)[2]):
@@ -295,7 +379,7 @@ class WhereAdded:
             ents = self._entries_of_step(book, i, n, nums)
             if not ents:
                 continue
-            j = self._previous(book, i, n)
+            j = None if self._turned(book, i, n, nums) else self._previous(book, i, n)
             if j is None:
                 continue
             a, b = self._region(book, j, n - 1), self._region(book, i, n)

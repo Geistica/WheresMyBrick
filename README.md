@@ -142,9 +142,10 @@ there. When pieces of the same colour were added at once, each spot goes to
 the piece whose size fits it.
 
 It's an estimate, so it stays quiet when unsure: when the view turned or
-zoomed, a sub-build starts, or too much changed at once, no box is shown. On
-9515 book 1 about a third of the parts-box pieces get a box, and in a check
-by eye about 9 in 10 boxes were in the right place. Turn it off in Settings
+zoomed, a sub-build starts, or too much changed at once, no box is shown.
+Tested on eight sets: depending on the set, 12 to 25% of the parts-box pieces
+get a box, and in a check by eye (96 pieces) about 5 in 6 were in the right
+place. Turn it off in Settings
 ("Show where a piece was added on the model").
 
 ## Building: step parts, bookmark and missing pieces
