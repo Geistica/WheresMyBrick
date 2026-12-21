@@ -11,8 +11,10 @@ Manuals/
 *.pdf
 *.part
 
-# Settings when run from source
+# Settings, your sets and part names when run from source
 settings.json
+library/
+catalog/
 
 # Build output
 build/

@@ -14,8 +14,11 @@ lists every page that uses it, with the piece highlighted.
 - Works with LEGO's own instruction PDFs, including sets with several books
 - Downloads a set's manuals from lego.com by set number
 - Shows "19 of 19 pieces found" by checking against the manual's parts list
-- Tells apart similar colours (light vs dark gray, red vs dark red)
-- Runs offline on your PC once the manual is downloaded
+- **All parts** view: every piece of the set with its name, searchable
+- **Missing pieces** list with the steps they block, ready to order
+- **Bookmark** the step you're building: see which pieces are still to come
+- Tells apart similar colours, Technic axle lengths and left/right parts
+- Recent sets on the start screen; reopens where you left off
 - Light and dark theme, and a single `.exe` that needs no Python
 
 ## Start
@@ -26,8 +29,9 @@ Run **`WheresMyBrick.exe`**. Windows may warn about an unknown app the first
 time ("Windows protected your PC" → **More info** → **Run anyway**), because
 the exe isn't code-signed.
 
-As the exe, the app keeps its settings and cache in
-`%LOCALAPPDATA%\WheresMyBrick`, and downloaded manuals in
+As the exe, the app keeps its settings, cache, your sets (bookmarks, missing
+pieces) and the part names in `%LOCALAPPDATA%\WheresMyBrick`, and downloaded
+manuals in
 `Documents\Where's My Brick` (changeable in Settings). Put an empty file named
 `portable.txt` next to the exe to keep everything next to it instead, e.g. on
 a USB stick.
@@ -88,6 +92,44 @@ have no PDFs on lego.com.
    **Maybe** (yellow) means another piece looks almost the same, so check
    that one yourself.
 
+The app remembers each set: the recent ones are on the start screen (click
+one to open it, right-click to remove it), and a set reopens at the page you
+were on. Ctrl+W or a click on the logo goes back to the start screen.
+
+## All parts
+
+![All parts of set 9515](docs/parts.png)
+
+**All parts** (above the page, or Ctrl+P) shows every piece of the set with
+its quantity, element ID and name, e.g. "Light Bluish Gray Technic Axle 3".
+Type in the search box to filter by element ID, name or colour ("black
+plate", "axle", "302326"). Click a piece to see its pages: the app goes to
+the first step that uses it.
+
+Part names come from [Rebrickable](https://rebrickable.com/)'s free parts
+catalog (about 2 MB, downloaded once and refreshed monthly; can be turned off
+in Settings).
+
+## Building: bookmark and missing pieces
+
+- **Bookmark** (flag button above the page, Ctrl+B): mark the step you're
+  building. Then each piece says how many are **still to come** from there
+  ("4 still to come", "All built"), and the **All parts** filter "Still to
+  come" lists only the pieces you still need.
+- **I'm missing:** when a part is picked, set how many of it you're missing
+  in the panel on the right. The **Missing pieces** list (Ctrl+M) shows them
+  all, with the first step that needs each one.
+
+![Missing pieces list](docs/missing.png)
+
+Export the list:
+
+- **Copy list**: text with element IDs and quantities, to paste into LEGO's
+  Pick a Brick or Bricks & Pieces (they work with element IDs).
+- **Save as CSV**: for a spreadsheet.
+- **Save for Rebrickable**: import it at rebrickable.com as a parts list.
+  From there you can export it as a BrickLink wanted list.
+
 ## How it works
 
 LEGO manuals have, as text in the PDF, an "Nx" count label under every piece
@@ -96,13 +138,22 @@ The app cuts out the picture above every count label (about 550 in a
 two-book set). It then matches each one to the parts list picture it looks
 most like, by outline, shading and colour.
 
-Tested on set 9515 (2 books, 144 pages, 234 different pieces):
+Technic axles of different lengths look the same, so the app also reads the
+length number in the circle next to them (as text in newer manuals, as a
+picture in older ones). Left/right versions of a part are told apart by
+checking the mirror image.
 
-- 76% of pieces: the count found is exactly the parts list quantity.
-- Checked by eye: 57 of 60 random matches were right.
-- Weak spots: Technic axles of different lengths (the length number is part
-  of the picture, not text), minifigure heads with different printed faces,
-  and left/right versions of a part.
+Tested on two sets ("exact" = the count found is exactly the parts list
+quantity):
+
+| Set | Pages | Different pieces | Exact |
+|---|---|---|---|
+| 9515 (Star Wars, 2 books) | 144 | 234 | 76% |
+| 42115 (Technic, 2 books) | 656 | 292 | 68% |
+
+Checked by eye on 9515: 57 of 60 random matches were right. Weak spots:
+minifigure parts with different printed faces, and pieces drawn very
+differently in the steps than in the parts list.
 
 ## Manuals without a text parts list
 
@@ -125,6 +176,7 @@ Click the gear button at the top right.
 - **Highlight colour:** orange, magenta, green or blue outlines on the page.
 - **Download folder:** where **Download set…** saves manuals.
 - **Open the last manual when the app starts.**
+- **Show part names** (from Rebrickable).
 - **CPU cores to use:** fewer keeps the PC responsive while a manual is read.
 - **Delete cache:** removes the saved manual readings (shows how much space
   they take). Safe: a manual is just read again the next time it's opened.
@@ -135,8 +187,20 @@ The app also remembers its window size and the picture search options.
 
 ## Keys
 
-Arrow keys / Page Up/Down change pages. The mouse wheel flips pages when the
-whole page is visible. Ctrl+wheel zooms.
+| Key | |
+|---|---|
+| Ctrl+O | Open manual |
+| Ctrl+D | Download a set |
+| Ctrl+P | Switch between pages and all parts |
+| Ctrl+F | Parts list page (in All parts: search) |
+| Ctrl+B | Bookmark this page as where you're building |
+| Ctrl+M | Missing pieces |
+| Ctrl+W | Close the manual (start screen) |
+| Ctrl + / − / 0 | Zoom in, out, fit |
+| ←/→, Page Up/Down, Home/End | Change pages |
+| F11 | Full screen |
+
+The mouse wheel flips pages when the whole page is visible. Ctrl+wheel zooms.
 
 ## Command line (picture search)
 
@@ -152,7 +216,10 @@ whole page is visible. Ctrl+wheel zooms.
 | `manual_index.py` | Reads the parts boxes and parts list of a manual |
 | `finder.py` | Picture search (also a command-line tool) |
 | `lego_download.py` | Finds and downloads manuals on lego.com |
+| `library.py` | Recent sets, bookmarks, missing pieces and their export |
+| `part_names.py` | Part and colour names (Rebrickable catalog) |
 | `settings.py` | Settings, and where files are kept |
+| `icon.py` | Draws the app icon |
 | `build_exe.py` | Builds `WheresMyBrick.exe` with PyInstaller |
 
 ## Legal
@@ -160,6 +227,6 @@ whole page is visible. Ctrl+wheel zooms.
 LEGO® is a trademark of the LEGO Group, which does not sponsor, authorize or
 endorse this project. The instruction manuals are © the LEGO Group. They are
 not part of this repository: the app downloads them from lego.com for your
-own use.
+own use. Part names: [Rebrickable](https://rebrickable.com/).
 
 The code is released under the [MIT License](LICENSE).

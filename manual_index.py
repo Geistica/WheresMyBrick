@@ -39,6 +39,8 @@ class Entry:
     image: np.ndarray = field(repr=False, default=None)   # BGR crop at IDX_DPI
     mask: np.ndarray = field(repr=False, default=None)    # uint8 0/255
     element_id: Optional[str] = None                      # parts list entries only
+    badge: object = field(repr=False, default=None)       # length badge (axles): the number
+                                                          # as text, or its picture (np.ndarray)
 
 
 def _words_mask(shape, words, k, pad=1):
@@ -48,6 +50,103 @@ def _words_mask(shape, words, k, pad=1):
                           int(np.ceil(w[2] * k)) + pad, int(np.ceil(w[3] * k)) + pad)
         m[max(y0, 0):y1, max(x0, 0):x1] = 255
     return m
+
+
+BADGE_SIZE = (20, 14)          # (h, w) of a normalised badge number
+
+
+def _badge_candidates(win: np.ndarray, k: float):
+    """Length badges in an image window: (centre x, centre y, digit mask) for each.
+
+    Older manuals print a cyan number in a white circle, as part of the picture.
+    (Newer ones write the number as text on a black circle: see text_badges.)"""
+    b, g, r = win[..., 0], win[..., 1], win[..., 2]
+    out = []
+    # style 1: cyan digits on white
+    cyan = ((g - r > 70) & (b - r > 90) & (b > 150) & (g > 110)).astype(np.uint8)
+    white = ((b > 215) & (g > 215) & (r > 215)).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(cyan, connectivity=8)
+    for c in range(1, n):
+        x, y, cw, ch, area = stats[c]
+        if not (0.6 * k <= ch <= 9 * k and area >= 4):
+            continue
+        pad = int(3 * k)
+        ring = white[max(y - pad, 0):y + ch + pad, max(x - pad, 0):x + cw + pad]
+        if ring.size == 0 or ring.mean() < 0.35:      # the number sits in a white disc
+            continue
+        r_ = int(max(cw, ch) * 1.2) + 2               # two-digit numbers are two blobs
+        X0, Y0 = max(x + cw // 2 - r_, 0), max(y + ch // 2 - r_, 0)
+        out.append((x + cw / 2, y + ch / 2, cyan[Y0:y + ch // 2 + r_, X0:x + cw // 2 + r_]))
+    return out
+
+
+def find_badge(img: np.ndarray, box, k: float):
+    """The length badge of an axle or tube, at the part's top right.
+
+    LEGO prints the length as a picture, so instead of reading it, badges are
+    compared with each other (same number = same picture).
+    Returns (normalised number shape, (x, y) centre in px, distance) or None."""
+    H, W = img.shape[:2]
+    x0, y0 = int(max((box[2] - 25) * k, 0)), int(max((box[1] - 28) * k, 0))
+    x1, y1 = int(min((box[2] + 28) * k, W)), int(min((box[3] + 4) * k, H))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    best = None
+    for cx, cy, digits in _badge_candidates(img[y0:y1, x0:x1].astype(np.int16), k):
+        cx, cy = x0 + cx, y0 + cy
+        if cx < (box[0] + box[2]) / 2 * k:
+            continue                     # a badge belongs to the part on its left
+        d = abs(cx - box[2] * k) + abs(cy - box[1] * k)
+        if best is None or d < best[0]:
+            best = (d, (cx, cy), digits)
+    if best is None:
+        return None
+    dist, centre, digits = best
+    ys, xs = np.nonzero(digits)
+    if len(xs) < 4:
+        return None
+    d = digits[ys.min():ys.max() + 1, xs.min():xs.max() + 1].astype(np.float32)
+    bh, bw = BADGE_SIZE
+    scale = min(bh / d.shape[0], bw / d.shape[1])
+    d = cv2.resize(d, (max(1, round(d.shape[1] * scale)), max(1, round(d.shape[0] * scale))),
+                   interpolation=cv2.INTER_AREA)
+    out = np.zeros(BADGE_SIZE, np.float32)
+    oy, ox = (bh - d.shape[0]) // 2, (bw - d.shape[1]) // 2
+    out[oy:oy + d.shape[0], ox:ox + d.shape[1]] = d
+    return cv2.GaussianBlur(out, (0, 0), 0.7), centre, dist
+
+
+def text_badges(img: np.ndarray, words, k: float) -> list:
+    """Newer manuals: the badge number is text on a black disc.
+    Returns [(number, (x, y) centre in px)]."""
+    H, W = img.shape[:2]
+    out = []
+    for w in words:
+        t = w[4]
+        if not re.fullmatch(r"\d{1,2}", t):
+            continue
+        h = w[3] - w[1]
+        if not 3 <= h <= 12:                       # step numbers are much bigger
+            continue
+        cx, cy = (w[0] + w[2]) / 2 * k, (w[1] + w[3]) / 2 * k
+        r = h * 0.42 * k                           # inside the disc, around the number
+        X0, Y0 = int(max(cx - r, 0)), int(max(cy - r, 0))
+        X1, Y1 = int(min(cx + r, W)), int(min(cy + r, H))
+        patch = img[Y0:Y1, X0:X1]
+        if patch.size == 0:
+            continue
+        dark = (patch.max(axis=2) < 80).mean()
+        if dark >= 0.45:                           # on a black disc
+            out.append((t, (cx, cy)))
+    return out
+
+
+def badge_similarity(a, b) -> float:
+    if isinstance(a, str) or isinstance(b, str):
+        return 1.0 if (isinstance(a, str) and isinstance(b, str) and a == b) else 0.0
+    x, y = a - a.mean(), b - b.mean()
+    d = float(np.sqrt((x * x).sum() * (y * y).sum()))
+    return float((x * y).sum() / d) if d > 0 else 0.0
 
 
 def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray] = None,
@@ -140,6 +239,27 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
             eid = nxt[4]
         out.append(Entry(book, page.number, int(COUNT_RE.match(w[4]).group(1)),
                          box, tuple(w[:4]), crop, mask, eid))
+    # length badges: each badge goes to the one part it is closest to
+    owner = {}
+    tb = text_badges(img, words, k)
+    for n, e in enumerate(out):
+        found = None
+        x0, y0, x1, y1 = (v * k for v in e.box)
+        for t, (cx, cy) in tb:       # number as text (newer manuals)
+            if (x0 + x1) / 2 <= cx <= x1 + 28 * k and y0 - 28 * k <= cy <= y1 + 4 * k:
+                d = abs(cx - x1) + abs(cy - y0)
+                if found is None or d < found[2]:
+                    found = (t, (cx, cy), d)
+        if found is None:
+            found = find_badge(img, e.box, k)   # number as picture (older manuals)
+        if found is None:
+            continue
+        badge, centre, d = found
+        key = (round(centre[0] / 4), round(centre[1] / 4))
+        if key not in owner or d < owner[key][0]:
+            owner[key] = (d, n, badge)
+    for _, n, badge in owner.values():
+        out[n].badge = badge
     return out
 
 
@@ -147,7 +267,7 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
 
 class Feat:
     """Precomputed matching features of one entry."""
-    __slots__ = ("gray", "mask", "colour", "aspect", "size")
+    __slots__ = ("gray", "mask", "colour", "aspect", "size", "badge")
 
     def __init__(self, e: Entry):
         g = cv2.cvtColor(e.image, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -157,6 +277,7 @@ class Feat:
         h, w = e.mask.shape
         self.aspect = w / h
         self.size = np.sqrt(max(cv2.countNonZero(e.mask), 1))
+        self.badge = getattr(e, "badge", None)
 
 
 def _ncc(a: np.ndarray, b: np.ndarray, m: np.ndarray) -> float:
@@ -184,24 +305,61 @@ def similarity(s: Feat, p: Feat) -> dict:
             M = np.float32([[1, 0, dx], [0, 1, dy]])
             shifted = cv2.warpAffine(sg, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
             best = max(best, _ncc(shifted, p.gray, both))
+    if s.badge is not None and p.badge is not None:
+        badge = badge_similarity(s.badge, p.badge)
+    elif s.badge is None and p.badge is None:
+        badge = None
+    else:                        # only one of the two has a length badge
+        badge = "step" if s.badge is not None else "plist"
     return dict(ncc=best, iou=iou,
                 cdist=finder.colour_distance(s.colour, p.colour),
                 aspect=abs(np.log(s.aspect / p.aspect)),
-                scale=s.size / p.size)
+                scale=s.size / p.size, badge=badge)
 
 
 # ------------------------------------------------------------------ the index
 
-# Weights tuned on set 9515 (2 books, 235 parts): 71% of parts get exactly the
-# parts list quantity; a hand check of 30 random assignments found 28 right.
+# Weights tuned on set 9515 (2 books, 234 parts: 178 get exactly the parts list
+# quantity) and 42115 (2 books, 292 Technic parts: 199 exact). Length badges took
+# 42115 from 182 to 199; the mirror check catches left/right mix-ups (on 9515
+# the wrong-hand part's mirror image fits +0.12..+0.63 better, the right one
+# -0.7..-1.1) without changing either test set.
 W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
-CACHE_VERSION = 3
+CACHE_VERSION = 5
+
+
+W_BADGE = 1.0                 # axle length badges: same number +, other number -
+BADGE_SAME = 0.82             # badge similarity above this = same number
+BADGE_ONLY_STEP = 0.40        # step shows a length badge, the parts list entry doesn't
+BADGE_ONLY_PLIST = 0.15       # the other way round (a badge can be hidden in a step)
+
+
+W_MIRROR = 1.0                # left/right parts: the mirror image fits better -> penalty
+MIRROR_MARGIN = 0.10          # ignore tiny differences (symmetric parts)
+MIRROR_TOP = 4                # check this many best candidates per entry
+
+
+def mirror_gain(s: "Feat", p: "Feat") -> float:
+    """How much better the step picture matches the parts list picture mirrored.
+    Clearly positive: p is probably the opposite-hand version of the real part."""
+    flipped = Feat.__new__(Feat)
+    flipped.gray, flipped.mask = cv2.flip(p.gray, 1), cv2.flip(p.mask, 1)
+    flipped.colour, flipped.aspect, flipped.size, flipped.badge = p.colour, p.aspect, p.size, p.badge
+    return similarity(s, flipped)["ncc"] - similarity(s, p)["ncc"]
 
 
 def pair_score(f: dict) -> float:
-    return f["ncc"] - W_COLOUR * f["cdist"] - W_ASPECT * f["aspect"]
+    score = f["ncc"] - W_COLOUR * f["cdist"] - W_ASPECT * f["aspect"]
+    b = f.get("badge")
+    if b == "step":
+        score -= BADGE_ONLY_STEP
+    elif b == "plist":
+        score -= BADGE_ONLY_PLIST
+    elif b is not None:
+        score += W_BADGE * (b - BADGE_SAME)
+    return score
 
 
 @dataclass
@@ -234,6 +392,18 @@ class Index:
             return n
         c = self.cands[n]
         return c[0][1] if c else None
+
+    def all_uses(self) -> dict:
+        """uses() for every part at once: {parts list index: [(entry, sure), ...]}."""
+        out: dict = {}
+        for i, c in enumerate(self.cands):
+            if not c:
+                continue
+            margin = c[0][0] - c[1][0] if len(c) > 1 else 1.0
+            out.setdefault(c[0][1], []).append((self.steps[i], margin >= MAYBE_MARGIN))
+            if len(c) > 1 and margin < MAYBE_MARGIN:
+                out.setdefault(c[1][1], []).append((self.steps[i], False))
+        return out
 
     def uses(self, j: int) -> list[tuple[Entry, bool]]:
         """Step entries showing parts list entry j: (entry, sure). 'Not sure' means
@@ -283,7 +453,15 @@ def _pairs_job(steps):
                 continue
             cands.append((pair_score(similarity(sf, pf)), j))
         cands.sort(reverse=True)
-        res.append(cands[:3])
+        # left/right versions of a part look alike: check the best few mirrored
+        top = []
+        for sc, j in cands[:MIRROR_TOP]:
+            g = mirror_gain(sf, _PL[j])
+            if g > MIRROR_MARGIN:
+                sc -= W_MIRROR * (g - MIRROR_MARGIN)
+            top.append((sc, j))
+        top.sort(reverse=True)
+        res.append(top[:3])
     return res
 
 

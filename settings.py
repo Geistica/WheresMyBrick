@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field, fields
 
 APP_NAME = "Where's My Brick?"
 APP_ID = "WheresMyBrick"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO_URL = "https://github.com/Geistica/WheresMyBrick"
 
 FROZEN = getattr(sys, "frozen", False)
@@ -49,6 +49,8 @@ else:
     DEFAULT_MANUALS_DIR = os.path.join(_documents_dir(), "Where's My Brick")
 
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+LIBRARY_DIR = os.path.join(DATA_DIR, "library")     # recent sets, covers, progress, missing pieces
+CATALOG_DIR = os.path.join(DATA_DIR, "catalog")     # part names (Rebrickable downloads)
 
 THEMES = {"system": "Same as Windows", "light": "Light", "dark": "Dark"}
 HIGHLIGHTS = {  # name: (sure match, maybe match) as RGB
@@ -69,6 +71,7 @@ class Settings:
     same_colour: bool = True
     strictness: float = 0.90
     workers: int = 0                      # 0 = automatic
+    part_names: bool = True               # download part names from Rebrickable
     geometry: str = ""
 
     # ---------------------------------------------------------------- derived

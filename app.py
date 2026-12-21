@@ -31,7 +31,9 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk
 import finder
 import icon
 import lego_download
+import library
 import manual_index
+import part_names
 import settings as cfg
 
 try:
@@ -87,6 +89,7 @@ ICONS = {  # Segoe Fluent Icons / MDL2 code points
     "open": "\uE8E5", "add": "\uE710", "prev": "\uE76B", "next": "\uE76C",
     "list": "\uE8FD", "zoom_in": "\uE8A3", "zoom_out": "\uE71F", "fit": "\uE9A6",
     "search": "\uE721", "stop": "\uE71A", "download": "\uE896", "settings": "\uE713",
+    "flag": "\uE7C1", "grid": "\uF0E2", "pages": "\uE8A5",
 }
 
 
@@ -230,6 +233,347 @@ class ResultList(ttk.Frame):
             y0, y1 = f.winfo_y() / total, (f.winfo_y() + f.winfo_height()) / total
             if y0 < top or y1 > bottom:
                 self.canvas.yview_moveto(max(0.0, y0 - 0.05))
+
+
+class PartsGrid(tk.Frame):
+    """Every part of the set as a clickable tile, with search and filters."""
+
+    TILE_W, TILE_H, IMG_W, IMG_H = 156, 190, 132, 84
+    FILTERS = ("All parts", "Still to come (from bookmark)", "Missing pieces")
+
+    def __init__(self, master, app: "App"):
+        super().__init__(master, bg=C.VIEW_BG)
+        self.app = app
+        F = app.fonts
+        bar = ttk.Frame(self, padding=(12, 8))
+        bar.pack(side="top", fill="x")
+        ttk.Label(bar, text=app._ic("search", "")).pack(side="left") if app.has_icons else None
+        self.search_var = tk.StringVar()
+        self.search = ttk.Entry(bar, textvariable=self.search_var, width=30)
+        self.search.pack(side="left", padx=(6, 0))
+        self.search_var.trace_add("write", lambda *_: self._later())
+        self.search.bind("<Escape>", lambda e: self.search_var.set(""))
+        ttk.Label(bar, text="element ID, name or colour", style="Muted.TLabel").pack(side="left", padx=8)
+        self.missing_btn = ttk.Button(bar, text="Missing pieces…", command=app.ask_missing)
+        self.missing_btn.pack(side="right")
+        self.filter_var = tk.StringVar(value=self.FILTERS[0])
+        ttk.Combobox(bar, textvariable=self.filter_var, values=self.FILTERS, state="readonly",
+                     width=28).pack(side="right", padx=8)
+        self.filter_var.trace_add("write", lambda *_: self.relayout())
+        self.count_label = ttk.Label(bar, text="", style="Muted.TLabel")
+        self.count_label.pack(side="right", padx=8)
+        tk.Frame(self, bg=C.BORDER, height=1).pack(side="top", fill="x")
+
+        self.canvas = tk.Canvas(self, bg=C.VIEW_BG, highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=C.VIEW_BG)
+        self._win = self.canvas.create_window(0, 0, anchor="nw", window=self.inner)
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", self._on_resize)
+        for w in (self.canvas, self.inner):
+            w.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
+            w.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+        self.empty = tk.Label(self.inner, text="", bg=C.VIEW_BG, fg=C.MUTED, font=F["body"], justify="center")
+        self.tiles: dict[int, dict] = {}
+        self._imgs: dict[int, ImageTk.PhotoImage] = {}
+        self.cols = 0
+        self._after = None
+        self.set_message("Open a manual to see all of its parts.")
+
+    # ------------------------------------------------------------ building
+    def set_message(self, text):
+        for t in self.tiles.values():
+            t["frame"].destroy()
+        self.tiles.clear()
+        self.empty.config(text=text)
+        self.empty.grid(row=0, column=0, padx=40, pady=60)
+        self.count_label.config(text="")
+        self._update_missing_btn()
+        self.after_idle(self._centre)
+
+    def build(self):
+        """One tile per parts list entry of the open manual."""
+        idx = self.app.index
+        for t in self.tiles.values():
+            t["frame"].destroy()
+        self.tiles.clear()
+        self.empty.grid_forget()
+        F = self.app.fonts
+        for j, pe in enumerate(idx.plist):
+            f = tk.Frame(self.inner, bg=C.CARD, highlightthickness=1, highlightbackground=C.BORDER,
+                         cursor="hand2", width=self.TILE_W, height=self.TILE_H)
+            f.pack_propagate(False)
+            img = tk.Label(f, bg="white", image=self._image(j), bd=0)
+            img.pack(padx=8, pady=(8, 4))
+            top = tk.Frame(f, bg=C.CARD)
+            top.pack(fill="x", padx=8)
+            qty = tk.Label(top, text=f"{pe.count}×", bg=C.CARD, fg=C.TEXT, font=F["semibold"])
+            qty.pack(side="left")
+            eid = tk.Label(top, text=pe.element_id, bg=C.CARD, fg=C.MUTED, font=F["small"])
+            eid.pack(side="right")
+            name = tk.Label(f, text="", bg=C.CARD, fg=C.TEXT, font=F["small"], wraplength=self.TILE_W - 22,
+                            justify="left", anchor="w", height=2)
+            name.pack(fill="x", padx=8)
+            state = tk.Label(f, text="", bg=C.CARD, fg=C.MUTED, font=F["small"], anchor="w")
+            state.pack(fill="x", padx=8, pady=(0, 6))
+            ws = (f, img, top, qty, eid, name, state)
+            for w in ws:
+                w.bind("<Button-1>", lambda e, j=j: self.app.select_part(j))
+                w.bind("<Enter>", lambda e, j=j: self._hover(j, True))
+                w.bind("<Leave>", lambda e, j=j: self._hover(j, False))
+                w.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel), add="+")
+            self.tiles[j] = dict(frame=f, name=name, state=state, bgw=(f, top, qty, eid, name, state), text="")
+            self.refresh(j)
+        self.cols = 0
+        self.relayout()
+
+    def _image(self, j):
+        if j not in self._imgs:
+            pe = self.app.index.plist[j]
+            im = Image.new("RGB", (self.IMG_W, self.IMG_H), "white")
+            if pe.image is not None:
+                part = Image.fromarray(cv2.cvtColor(pe.image, cv2.COLOR_BGR2RGB))
+                s = min(self.IMG_W / part.width, self.IMG_H / part.height, 1.6)
+                part = part.resize((max(1, int(part.width * s)), max(1, int(part.height * s))), Image.LANCZOS)
+                im.paste(part, ((self.IMG_W - part.width) // 2, (self.IMG_H - part.height) // 2))
+            self._imgs[j] = ImageTk.PhotoImage(im)
+        return self._imgs[j]
+
+    def refresh(self, j=None):
+        """Update name and status lines (all tiles, or one)."""
+        for k in ([j] if j is not None else list(self.tiles)):
+            t = self.tiles.get(k)
+            if not t:
+                continue
+            info = self.app.part_info(k)
+            t["name"].config(text=self._fit(info["name"]) or " ")
+            if info["missing"]:
+                t["state"].config(text=f"{info['missing']} missing", fg=C.WARN)
+            elif info["todo"] is not None and info["found"]:
+                t["state"].config(text=f"{info['todo']} still to come" if info["todo"] else "All built",
+                                  fg=C.ACCENT if info["todo"] else C.MUTED)
+            else:
+                pages = info["pages"]
+                t["state"].config(text=f"On {pages} page{'s' if pages != 1 else ''}" if pages else "Not found in steps",
+                                  fg=C.MUTED)
+            t["text"] = f"{self.app.index.plist[k].element_id} {info['name']}".lower()
+            t["info"] = info
+        self._update_missing_btn()
+
+    def _fit(self, text, lines=2):
+        """Shorten a name to fit the tile in `lines` lines."""
+        font = tkfont.Font(font=self.app.fonts["small"])
+        width = self.TILE_W - 22 - 16      # Tk wraps a little earlier than measured
+
+        def wrapped(t):            # number of lines the label will need (word wrap)
+            n, line = 1, ""
+            for word in t.split():
+                trial = f"{line} {word}".strip()
+                if font.measure(trial) <= width or not line:
+                    line = trial
+                else:
+                    n, line = n + 1, word
+            return n
+        if wrapped(text) <= lines:
+            return text
+        while text and wrapped(text + "…") > lines:
+            text = text[:-1]
+        return text.rstrip(" ,([/") + "…"
+
+    def _update_missing_btn(self):
+        st = self.app.set_state
+        n = sum(st.missing.values()) if st else 0
+        self.missing_btn.config(text=f"Missing pieces ({n})…" if n else "Missing pieces…")
+
+    # -------------------------------------------------------------- layout
+    def _later(self):
+        if self._after:
+            self.after_cancel(self._after)
+        self._after = self.after(150, self.relayout)
+
+    def _on_resize(self, e):
+        cols = max(1, (e.width - 16) // (self.TILE_W + 12))
+        if cols != self.cols and self.tiles:
+            self.relayout()
+        self._centre()
+
+    def _centre(self):
+        width = max(self.canvas.winfo_width(), 300)
+        used = self.cols * (self.TILE_W + 12) if self.tiles and self.cols else self.inner.winfo_reqwidth()
+        self.canvas.coords(self._win, max(0, (width - used) // 2), 0)
+
+    def visible(self) -> list[int]:
+        q = self.search_var.get().strip().lower()
+        mode = self.FILTERS.index(self.filter_var.get()) if self.filter_var.get() in self.FILTERS else 0
+        out = []
+        for j, t in self.tiles.items():
+            info = t.get("info") or {}
+            if q and not all(word in t["text"] for word in q.split()):
+                continue
+            if mode == 1 and not info.get("todo"):
+                continue
+            if mode == 2 and not info.get("missing"):
+                continue
+            out.append(j)
+        return out
+
+    def relayout(self):
+        self._after = None
+        if not self.tiles:
+            return
+        width = max(self.canvas.winfo_width(), 300)
+        self.cols = max(1, (width - 16) // (self.TILE_W + 12))
+        for t in self.tiles.values():
+            t["frame"].grid_forget()
+        vis = self.visible()
+        for n, j in enumerate(vis):
+            self.tiles[j]["frame"].grid(row=n // self.cols, column=n % self.cols, padx=6, pady=6, sticky="n")
+        mode = self.filter_var.get()
+        if not vis:
+            self.empty.config(text="No parts match." if self.search_var.get().strip() else
+                              "No missing pieces marked yet. Pick a part and set \"I'm missing\" on the right."
+                              if mode == self.FILTERS[2] else
+                              "Set a bookmark first: go to the step you're building and press the flag "
+                              "button (Ctrl+B)." if mode == self.FILTERS[1] and
+                              (not self.app.set_state or self.app.set_state.progress_page < 0) else
+                              "Nothing left to build after your bookmark.")
+            self.empty.grid(row=0, column=0, columnspan=self.cols, padx=40, pady=60)
+        else:
+            self.empty.grid_forget()
+        self.count_label.config(text=f"{len(vis)} of {len(self.tiles)} parts")
+        self.canvas.yview_moveto(0)
+        self._centre()
+        # Windows doesn't always repaint tiles that moved: hide and show the grid once
+        self.canvas.itemconfigure(self._win, state="hidden")
+        self.canvas.update_idletasks()
+        self.canvas.itemconfigure(self._win, state="normal")
+
+    def _hover(self, j, on):
+        t = self.tiles.get(j)
+        if t:
+            bg = C.HOVER_BG if on else C.CARD
+            for w in t["bgw"]:
+                w.config(bg=bg)
+
+    def _wheel(self, e):
+        top, bottom = self.canvas.yview()
+        if not (top <= 0 and bottom >= 1):
+            self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+
+class MissingDialog:
+    """The pieces marked as missing, which steps need them, and export."""
+
+    def __init__(self, app: "App"):
+        self.app = app
+        self.top = top = tk.Toplevel(app.root)
+        top.title("Missing pieces")
+        top.transient(app.root)
+        top.configure(bg=app.bg)
+        top.iconphoto(False, app._icon)
+        dark_title_bar(top, C.DARK)
+        top.minsize(640, 360)
+        f = ttk.Frame(top, padding=20)
+        f.pack(fill="both", expand=True)
+        self.head = ttk.Label(f, text="", style="Section.TLabel")
+        self.head.pack(anchor="w")
+        ttk.Label(f, style="Muted.TLabel", wraplength=640, justify="left",
+                  text="Pick a part (in \"All parts\" or on a page) and set \"I'm missing\" on the right "
+                       "to add it here. Double-click a row to see where the part is used."
+                  ).pack(anchor="w", pady=(2, 10))
+        cols = ("qty", "id", "name", "first")
+        tf = ttk.Frame(f)
+        tf.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tf, columns=cols, show="headings", height=12, selectmode="browse")
+        for c, label, w, anchor in (("qty", "Missing", 90, "e"), ("id", "Element ID", 100, "w"),
+                                    ("name", "Part", 300, "w"), ("first", "First needed on", 170, "w")):
+            self.tree.heading(c, text=label, anchor=anchor)
+            self.tree.column(c, width=w, anchor=anchor, stretch=c == "name")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<Double-1>", self._open_row)
+        self.tree.bind("<Return>", self._open_row)
+        ttk.Label(f, style="Muted.TLabel", wraplength=640, justify="left",
+                  text="Order by element ID at LEGO's Pick a Brick or Bricks & Pieces. For BrickLink, "
+                       "import the Rebrickable file at rebrickable.com (My LEGO › Parts lists), then "
+                       "export it from there as a BrickLink wanted list."
+                  ).pack(anchor="w", pady=(10, 0))
+        btns = ttk.Frame(f)
+        btns.pack(fill="x", pady=(12, 0))
+        ttk.Button(btns, text="Close", command=self.close).pack(side="right")
+        self.exp = [ttk.Button(btns, text="Copy list", style="Accent.TButton", command=self.copy),
+                    ttk.Button(btns, text="Save as CSV…", command=lambda: self.save("csv")),
+                    ttk.Button(btns, text="Save for Rebrickable…", command=lambda: self.save("rebrickable"))]
+        for b in self.exp:
+            b.pack(side="left", padx=(0, 8))
+        self.clear_btn = ttk.Button(btns, text="Clear all", command=self.clear)
+        self.clear_btn.pack(side="right", padx=(0, 8))
+        self.fill()
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Escape>", lambda e: self.close())
+        top.update_idletasks()
+        r = app.root
+        x = r.winfo_rootx() + (r.winfo_width() - top.winfo_reqwidth()) // 2
+        top.geometry(f"+{max(x, 0)}+{max(r.winfo_rooty() + 80, 0)}")
+
+    def fill(self):
+        app = self.app
+        self.rows = library.missing_rows(app.index, app.set_state, app.names_lookup(),
+                                         lambda b, p: app.page_name(app._g_of.get((b, p), 0)))
+        self.tree.delete(*self.tree.get_children())
+        for r in self.rows:
+            name = f"{r['colour']} {r['name']}".strip() or "–"
+            first = r["pages_text"].split(", ")[0] if r["pages_text"] else "not found in the steps"
+            self.tree.insert("", "end", iid=r["element_id"], values=(f"{r['qty']} of {r['of']}", r["element_id"], name, first))
+        n = sum(r["qty"] for r in self.rows)
+        self.head.config(text=f"{n} missing piece{'s' if n != 1 else ''} · {len(self.rows)} different part"
+                              f"{'s' if len(self.rows) != 1 else ''} · {app.set_state.title}" if self.rows
+                         else f"No missing pieces marked · {app.set_state.title}")
+        for b in self.exp + [self.clear_btn]:
+            b.config(state="normal" if self.rows else "disabled")
+
+    def _open_row(self, _e=None):
+        sel = self.tree.selection()
+        if sel:
+            j = next((k for k, pe in enumerate(self.app.index.plist) if pe.element_id == sel[0]), None)
+            if j is not None:
+                self.app.select_part(j)
+
+    def copy(self):
+        text = library.export_text(self.rows, self.app.set_state.title)
+        self.top.clipboard_clear()
+        self.top.clipboard_append(text)
+        self.head.config(text="Copied to the clipboard.")
+        self.top.after(1800, self.fill)
+
+    def save(self, kind):
+        title = re.sub(r"[^\w\- ]", "", self.app.set_state.title).strip() or "set"
+        path = filedialog.asksaveasfilename(
+            parent=self.top, defaultextension=".csv", filetypes=[("CSV files", "*.csv")],
+            initialfile=f"{title} missing{' (Rebrickable)' if kind == 'rebrickable' else ''}.csv")
+        if not path:
+            return
+        data = library.export_csv(self.rows) if kind == "csv" else library.export_rebrickable(self.rows)
+        with open(path, "w", encoding="utf-8-sig" if kind == "csv" else "utf-8", newline="") as fh:
+            fh.write(data)
+        self.head.config(text=f"Saved {os.path.basename(path)}")
+
+    def clear(self):
+        if messagebox.askyesno("Clear missing pieces?", "Remove all pieces from the missing list?",
+                               parent=self.top):
+            self.app.set_state.missing.clear()
+            self.app.library.save()
+            self.app._missing_updated()
+            self.fill()
+
+    def close(self):
+        self.top.destroy()
+        self.app._missing_dialog = None
 
 
 class DownloadDialog:
@@ -481,6 +825,13 @@ class SettingsDialog:
         ttk.Checkbutton(card, text="Open the last manual when the app starts", variable=self.reopen_var,
                         style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton",
                         command=self._set_reopen).pack(anchor="w", pady=(8, 0))
+        self.names_var = tk.BooleanVar(value=st.part_names)
+        ttk.Checkbutton(card, text="Show part names (e.g. \"Black Plate 1 x 2\")", variable=self.names_var,
+                        style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton",
+                        command=self._set_names).pack(anchor="w", pady=(6, 0))
+        ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
+                  text="Names come from Rebrickable's free parts catalog (about 2 MB, downloaded "
+                       "once and refreshed monthly).").pack(anchor="w", pady=(2, 0))
 
         # ---- speed
         card = self._card(f, "Speed")
@@ -518,8 +869,12 @@ class SettingsDialog:
         self.link.pack(anchor="w", pady=(2, 0))
         self.link.bind("<Button-1>", lambda e: __import__("webbrowser").open(cfg.REPO_URL))
         ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
-                  text="LEGO® is a trademark of the LEGO Group, which does not sponsor, authorize "
-                       "or endorse this app.").pack(anchor="w", pady=(6, 0))
+                  text="Keyboard: Ctrl+O open · Ctrl+D download · Ctrl+P all parts · Ctrl+F parts list "
+                       "(search in All parts) · Ctrl+B bookmark · Ctrl+M missing pieces · Ctrl+W close · "
+                       "Ctrl +/−/0 zoom · F11 full screen").pack(anchor="w", pady=(6, 0))
+        ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
+                  text="Part names: rebrickable.com. LEGO® is a trademark of the LEGO Group, which does "
+                       "not sponsor, authorize or endorse this app.").pack(anchor="w", pady=(6, 0))
 
         btns = ttk.Frame(f)
         btns.pack(fill="x", pady=(14, 0))
@@ -582,6 +937,14 @@ class SettingsDialog:
         self.app.settings.reopen_last = bool(self.reopen_var.get())
         self._changed()
 
+    def _set_names(self):
+        self.app.settings.part_names = bool(self.names_var.get())
+        self._changed()
+        if self.app.settings.part_names and not self.app.catalog.ready:
+            self.app.catalog.load_in_background()
+            self.app.root.after(400, self.app._poll_catalog)
+        self.app._names_ready()
+
     def _set_workers(self):
         v = self.workers_var.get()
         self.app.settings.workers = 0 if v.startswith("Auto") else int(v)
@@ -621,6 +984,7 @@ class SettingsDialog:
         self.hl_var.set(new.highlight)
         self.folder_var.set(new.manuals_folder)
         self.reopen_var.set(new.reopen_last)
+        self.names_var.set(new.part_names)
         self.workers_var.set(self._worker_values[0])
         self.app.colour_var.set(new.same_colour)
         self.app.thr_var.set(new.strictness)
@@ -675,6 +1039,16 @@ class App:
         self._summary_args = (None, None, 0, "Open a manual to start.")
         self._index_msg = ("", "MUTED")
         self.settings = cfg.Settings.load()
+        self.library = library.Library(cfg.LIBRARY_DIR)
+        self.set_state: library.SetState | None = None
+        self.catalog = part_names.Catalog(cfg.CATALOG_DIR)
+        self._uses: dict = {}             # parts list index -> [(entry, sure)]
+        self._g_of: dict = {}             # (book, local page) -> global page
+        self.view_mode = "pages"          # pages | parts
+        self._empty_widgets = []
+        self._cover_imgs = {}
+        self._missing_dialog = None
+        self._fullscreen = False
 
         root.title(cfg.APP_NAME)
         geo = self.settings.geometry
@@ -688,6 +1062,10 @@ class App:
         root.iconphoto(True, *self._icons)
         self.apply_theme()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._bind_keys()
+        if self.settings.part_names:
+            self.catalog.load_in_background()
+            self.root.after(400, self._poll_catalog)
         if not paths and self.settings.reopen_last:
             paths = [p for p in self.settings.last_files if os.path.exists(p)] or None
         if paths:
@@ -729,6 +1107,12 @@ class App:
             self.index_bar.pack(side="left", pady=4)
         self._thumbs.clear()
         self._refresh_results()
+        if self.index:
+            self.parts_grid.build()
+        elif self.pages:
+            self.parts_grid.set_message("Reading the manual…")
+        self._update_part_card()
+        self.set_view(self.view_mode)
         self.root.update_idletasks()
         self.render()
         dark_title_bar(self.root, C.DARK)
@@ -769,7 +1153,9 @@ class App:
         header.pack(side="top", fill="x")
         tk.Frame(self.root, bg=C.BORDER, height=1).pack(side="top", fill="x")
         self._logo = ImageTk.PhotoImage(icon.icon_image(40))
-        tk.Label(header, image=self._logo, bg=C.CARD).pack(side="left", padx=(16, 10), pady=10)
+        logo = tk.Label(header, image=self._logo, bg=C.CARD, cursor="hand2")
+        logo.pack(side="left", padx=(16, 10), pady=10)
+        logo.bind("<Button-1>", lambda e: self.close_manual())
         titles = tk.Frame(header, bg=C.CARD)
         titles.pack(side="left")
         tk.Label(titles, text="Where's My Brick?", bg=C.CARD, fg=C.TEXT, font=F["title"]).pack(anchor="w")
@@ -791,7 +1177,8 @@ class App:
         self.index_label = tk.Label(sbar, text="", bg=self.bg, fg=C.MUTED, font=F["small"])
         self.index_label.pack(side="left", padx=(14, 8), pady=4)
         self.index_bar = ttk.Progressbar(sbar, mode="determinate", length=160)
-        tk.Label(sbar, text="Tip: drag a box around a part · ←/→ change page · Ctrl+wheel zooms",
+        tk.Label(sbar, text="Drag a box around a part · ←/→ page · Ctrl+P all parts · Ctrl+F parts list · "
+                            "Ctrl+B bookmark · F11 full screen",
                  bg=self.bg, fg=C.MUTED, font=F["small"]).pack(side="right", padx=14)
 
         body = tk.Frame(self.root, bg=self.bg)
@@ -812,10 +1199,21 @@ class App:
                                 text="Drag a box around a part on the page.\n"
                                      "The parts list (button above the page) works best.")
         self.preview.pack(fill="x", padx=10, pady=(10, 4), ipady=6)
-        self.part_label = tk.Label(card, text="", bg=C.CARD, fg=C.TEXT, font=F["semibold"], anchor="w")
+        self.part_label = tk.Label(card, text="", bg=C.CARD, fg=C.TEXT, font=F["semibold"], anchor="w",
+                                   justify="left", wraplength=300)
         self.part_label.pack(fill="x", padx=12)
         self.part_sub = tk.Label(card, text="", bg=C.CARD, fg=C.MUTED, font=F["small"], anchor="w")
         self.part_sub.pack(fill="x", padx=12, pady=(0, 10))
+        self.missing_row = tk.Frame(card, bg=C.CARD)
+        tk.Label(self.missing_row, text="I'm missing", bg=C.CARD, fg=C.TEXT, font=F["small"]).pack(side="left")
+        self.missing_var = tk.StringVar(value="0")
+        self.missing_spin = ttk.Spinbox(self.missing_row, from_=0, to=99, width=4, textvariable=self.missing_var,
+                                        command=self._missing_changed)
+        self.missing_spin.pack(side="left", padx=6)
+        self.missing_spin.bind("<Return>", lambda e: self._missing_changed())
+        self.missing_spin.bind("<FocusOut>", lambda e: self._missing_changed())
+        self.missing_of = tk.Label(self.missing_row, text="", bg=C.CARD, fg=C.MUTED, font=F["small"])
+        self.missing_of.pack(side="left")
 
         found = ttk.Frame(side)
         found.pack(fill="x", pady=(16, 0))
@@ -879,6 +1277,14 @@ class App:
         view.pack(side="left", fill="both", expand=True)
         tb = ttk.Frame(view, padding=(10, 6))
         tb.pack(side="top", fill="x")
+        self.view_var = tk.StringVar(value=self.view_mode)
+        seg = ttk.Frame(tb)
+        seg.pack(side="left", padx=(0, 14))
+        for val, name, label in (("pages", "pages", "Pages"), ("parts", "grid", "All parts")):
+            ttk.Radiobutton(seg, text=self._ic(name, label), value=val, variable=self.view_var,
+                            style="Toggle.TButton" if sv_ttk else "Toolbutton",
+                            command=lambda: self.set_view(self.view_var.get())).pack(side="left", padx=(0, 2))
+        self.page_tools = tb
         ttk.Button(tb, text=self._ic("prev", "◀"), style="Icon.TButton",
                    command=lambda: self.goto(self.page - 1)).pack(side="left")
         self.page_var = tk.StringVar(value="")
@@ -891,6 +1297,12 @@ class App:
                    command=lambda: self.goto(self.page + 1)).pack(side="left", padx=(6, 0))
         self.book_label = ttk.Label(tb, text="", style="Muted.TLabel")
         self.book_label.pack(side="left", padx=(12, 0))
+        self.flag_btn = ttk.Button(tb, text=self._ic("flag", "Bookmark"), command=self.mark_progress)
+        self.flag_btn.pack(side="left", padx=(14, 0))
+        self.bm_label = tk.Label(tb, text="", fg=C.MUTED, font=F["small"], cursor="hand2",
+                                 bg=ttk.Style().lookup("TFrame", "background") or self.bg)
+        self.bm_label.pack(side="left", padx=(8, 0))
+        self.bm_label.bind("<Button-1>", lambda e: self.goto_bookmark())
         ttk.Button(tb, text=self._ic("zoom_in", "+"), style="Icon.TButton",
                    command=lambda: self.set_zoom(1.25)).pack(side="right")
         ttk.Button(tb, text=self._ic("fit", "Fit"), style="Icon.TButton",
@@ -900,8 +1312,9 @@ class App:
         ttk.Button(tb, text=self._ic("list", "Parts list"), command=self.goto_parts_list).pack(side="right", padx=(0, 14))
         tk.Frame(view, bg=C.BORDER, height=1).pack(side="top", fill="x")
 
-        cf = tk.Frame(view, bg=C.VIEW_BG)
+        cf = self.page_frame = tk.Frame(view, bg=C.VIEW_BG)
         cf.pack(fill="both", expand=True)
+        self.parts_grid = PartsGrid(view, self)
         self.canvas = tk.Canvas(cf, bg=C.VIEW_BG, highlightthickness=0, cursor="crosshair")
         vs = ttk.Scrollbar(cf, orient="vertical", command=self.canvas.yview)
         hs = ttk.Scrollbar(cf, orient="horizontal", command=self.canvas.xview)
@@ -1004,6 +1417,7 @@ class App:
                 messagebox.showerror("Can't open file", f"{os.path.basename(path)}\n\n{e}")
                 return
         self.stop_search()
+        self._save_set_state()
         current = None
         if keep_part and self.pages:
             b, i = self.pages[self.page]
@@ -1012,8 +1426,12 @@ class App:
         self.books = books
         self._parts_pages = None
         self.query = None
+        self.index = None
+        self._uses = {}
         self._thumbs.clear()
         self.pages = [(b, i) for b, (_, d) in enumerate(books) for i in range(d.page_count)]
+        self._g_of = {bl: g for g, bl in enumerate(self.pages)}
+        self.set_state = self.library.opened([p for p, _ in books], [d for _, d in books])
         if not keep_part:
             self.template = None
             self.expected = None
@@ -1027,14 +1445,18 @@ class App:
                                else f"{len(names)} books ({', '.join(names)}) · {pages}")
         self.page_total.config(text=f"/ {len(self.pages)}")
         self.zoom = None
-        start = 0          # stay on the same page when adding a book
+        # where you left off last time (or the same page when adding a book)
+        start = self.set_state.last_page if 0 <= self.set_state.last_page < len(self.pages) else 0
         if current:
             for g, (b, i) in enumerate(self.pages):
                 if (self.books[b][0], i) == current:
                     start = g
+        self.set_view("pages")
         self.goto(start)
+        self._update_part_card()
         self.settings.last_files = [p for p, _ in books]
         self.settings.save()
+        self.parts_grid.set_message("Reading the manual…")
         self._start_index()
 
     # --------------------------------------------------------------- index
@@ -1083,10 +1505,15 @@ class App:
         idx = st["result"]
         if st["error"] or idx is None:
             self._set_index_msg("● Couldn't read the parts boxes; using picture search", "WARN")
+            self.parts_grid.set_message("Couldn't read this manual's parts list.")
         elif not idx.plist or not idx.steps:
             self._set_index_msg("● No text parts list in this manual; using picture search", "WARN")
+            self.parts_grid.set_message("This manual has no parts list the app can read,\n"
+                                        "so there's no parts overview. Picture search still works.")
         else:
             self.index = idx
+            self._uses = idx.all_uses()
+            self.parts_grid.build()
             self.thr_hint.config(text=self.THR_HINT_INDEX)
             self._show_opts(False)
             self._set_index_msg(f"● Manual ready: {len(idx.steps)} parts-box entries "
@@ -1126,6 +1553,10 @@ class App:
         if not self.pages:
             return
         self.page = max(0, min(i, len(self.pages) - 1))
+        if self.set_state:
+            self.set_state.last_page = self.page
+        if self.view_mode != "pages":
+            self.set_view("pages")
         self.render()
         self.canvas.yview_moveto(0)
         self.canvas.xview_moveto(0)
@@ -1137,28 +1568,332 @@ class App:
         self.render()
 
     # -------------------------------------------------------------- drawing
+    # ------------------------------------------------------------ shortcuts
+    def _bind_keys(self):
+        def bind(seqs, fn, in_entry=True):
+            def handler(e):
+                if not in_entry and isinstance(e.widget, (tk.Entry, ttk.Entry, ttk.Spinbox, ttk.Combobox)):
+                    return None
+                fn()
+                return "break"
+            for seq in seqs.split():
+                self.root.bind(seq, handler)
+        bind("<Control-o> <Control-O>", self.ask_open)
+        bind("<Control-d> <Control-D>", self.ask_download)
+        bind("<Control-f> <Control-F>", self._ctrl_f)
+        bind("<Control-p> <Control-P>", lambda: self.set_view("parts" if self.view_mode == "pages" else "pages"))
+        bind("<Control-b> <Control-B>", self.mark_progress)
+        bind("<Control-m> <Control-M>", self.ask_missing)
+        bind("<Control-w> <Control-W>", self.close_manual)
+        bind("<Control-comma>", self.ask_settings)
+        bind("<F11>", self.toggle_fullscreen)
+        bind("<Escape>", lambda: self._fullscreen and self.toggle_fullscreen(), in_entry=False)
+        bind("<Control-plus> <Control-equal> <Control-KP_Add>", lambda: self.set_zoom(1.25))
+        bind("<Control-minus> <Control-KP_Subtract>", lambda: self.set_zoom(0.8))
+        bind("<Control-0> <Control-KP_0>", lambda: self.set_zoom(None))
+        bind("<Home>", lambda: self.view_mode == "pages" and self.goto(0), in_entry=False)
+        bind("<End>", lambda: self.view_mode == "pages" and self.goto(len(self.pages) - 1), in_entry=False)
+
+    def _ctrl_f(self):
+        if self.view_mode == "parts":
+            self.parts_grid.search.focus_set()
+            self.parts_grid.search.select_range(0, "end")
+        else:
+            self.goto_parts_list()
+
+    def toggle_fullscreen(self):
+        self._fullscreen = not self._fullscreen
+        self.root.attributes("-fullscreen", self._fullscreen)
+
+    # ----------------------------------------------------------- part names
+    def _poll_catalog(self):
+        if self.catalog.loading:
+            self.root.after(400, self._poll_catalog)
+            return
+        self._names_ready()
+
+    def _names_ready(self):
+        """Part names arrived (or were switched on/off): show them everywhere."""
+        self._update_part_card()
+        if self.index and self.parts_grid.tiles:
+            self.parts_grid.refresh()
+            self.parts_grid.relayout()
+
+    def names_lookup(self):
+        return self.catalog if self.settings.part_names and self.catalog.ready else None
+
+    def name_of(self, element_id) -> str:
+        c = self.names_lookup()
+        return c.describe(element_id) if c else ""
+
+    # ---------------------------------------------------------- set & parts
+    def part_info(self, j) -> dict:
+        """Name, pages, missing count and pieces still to come for parts list entry j."""
+        pe = self.index.plist[j]
+        uses = [(e, self._g_of.get((e.book, e.page), -1)) for e, sure in self._uses.get(j, []) if sure]
+        st = self.set_state
+        todo = None
+        if st and st.progress_page >= 0:
+            todo = sum(e.count for e, g in uses if g >= st.progress_page)
+        return dict(name=self.name_of(pe.element_id), pages=len({g for _, g in uses}),
+                    found=sum(e.count for e, _ in uses), todo=todo,
+                    missing=st.missing.get(pe.element_id, 0) if st else 0)
+
+    def set_view(self, mode):
+        """Show the pages or the grid of all parts."""
+        self.view_mode = mode
+        self.view_var.set(mode)
+        if mode == "parts":
+            self.page_frame.pack_forget()
+            self.parts_grid.pack(fill="both", expand=True)
+            self.parts_grid.search.focus_set()
+        else:
+            self.parts_grid.pack_forget()
+            self.page_frame.pack(fill="both", expand=True)
+            self.canvas.focus_set()
+        state = "normal" if mode == "pages" else "disabled"
+        for w in self.page_tools.winfo_children():
+            if w.winfo_class() in ("TButton", "TEntry"):
+                w.configure(state=state)
+
+    def select_part(self, j):
+        """Pick parts list entry j (from the grid or the missing list): show its pages."""
+        if not self.index:
+            return
+        pe = self.index.plist[j]
+        path, doc = self.books[pe.book]
+        try:
+            self.template = finder.template_from_pdf(doc, pe.page, pe.box, doc_id=path)
+        except Exception as ex:
+            self.status.config(text=f"Couldn't use that part: {ex}")
+            return
+        self._show_preview()
+        self._show_index_part(j)
+        pages = sorted(g for g, r in self.results.items() if any(not h.maybe for h in r.hits)) or sorted(self.results)
+        st = self.set_state
+        later = [g for g in pages if st and g >= st.progress_page >= 0]
+        target = (later or pages or [self._g_of.get((pe.book, pe.page), self.page)])[0]
+        self.set_view("pages")
+        self.goto(target)
+
+    def _show_index_part(self, j):
+        self.query = j
+        self.expected = self.index.plist[j].count
+        self._update_part_card()
+        self.start_search()
+
+    def _update_part_card(self):
+        """Name, element ID and the "I'm missing" control for the picked part."""
+        if not hasattr(self, "missing_row"):
+            return
+        if self.query is None or not self.index or self.template is None:
+            self.missing_row.pack_forget()
+            return
+        pe = self.index.plist[self.query]
+        name = self.name_of(pe.element_id)
+        self.part_label.config(text=name or f"Part {pe.element_id}")
+        self.part_sub.config(text=f"Element {pe.element_id} · {pe.count}× in the parts list")
+        self._setting_missing = True
+        self.missing_spin.config(to=pe.count)
+        self.missing_var.set(str(self.set_state.missing.get(pe.element_id, 0) if self.set_state else 0))
+        self._setting_missing = False
+        self.missing_of.config(text=f"of {pe.count}")
+        self.missing_row.pack(fill="x", padx=12, pady=(0, 10), after=self.part_sub)
+        self.part_sub.pack_configure(pady=(0, 6))
+
+    def _missing_changed(self):
+        if getattr(self, "_setting_missing", False) or self.query is None or not self.set_state:
+            return
+        pe = self.index.plist[self.query]
+        try:
+            n = max(0, min(int(self.missing_var.get() or 0), pe.count))
+        except ValueError:
+            n = self.set_state.missing.get(pe.element_id, 0)
+        self.missing_var.set(str(n))
+        if n == self.set_state.missing.get(pe.element_id, 0):
+            return
+        if n:
+            self.set_state.missing[pe.element_id] = n
+        else:
+            self.set_state.missing.pop(pe.element_id, None)
+        self.library.save()
+        self._missing_updated(self.query)
+
+    def _missing_updated(self, j=None):
+        """The missing list changed: update the grid, the summary and an open missing list."""
+        if self.parts_grid.tiles:
+            self.parts_grid.refresh(j)
+        if self.query is not None and self.index and self.colour_var.get():
+            keep = self.page
+            self._index_search()
+            self.goto(keep) if self.view_mode == "pages" else None
+        self._update_part_card()
+        if self._missing_dialog and self._missing_dialog.top.winfo_exists():
+            self._missing_dialog.fill()
+
+    def ask_missing(self):
+        if not self.index or not self.set_state:
+            messagebox.showinfo("Missing pieces", "Open a manual with a parts list first.")
+            return
+        if self._missing_dialog and self._missing_dialog.top.winfo_exists():
+            self._missing_dialog.fill()
+            self._missing_dialog.top.lift()
+            return
+        self._missing_dialog = MissingDialog(self)
+
+    # ------------------------------------------------------------- bookmark
+    def mark_progress(self):
+        """Bookmark the page you're building (press again on it to remove it)."""
+        if not self.pages or not self.set_state:
+            return
+        st = self.set_state
+        st.progress_page = -1 if st.progress_page == self.page else self.page
+        self.library.save()
+        self._update_bookmark()
+        if self.parts_grid.tiles:
+            self.parts_grid.refresh()
+            self.parts_grid.relayout()
+        if self.query is not None and self.index and self.colour_var.get():
+            self._index_search()
+
+    def goto_bookmark(self):
+        if self.set_state and self.set_state.progress_page >= 0:
+            self.goto(self.set_state.progress_page)
+
+    def _update_bookmark(self):
+        st = self.set_state
+        here = bool(st and st.progress_page == self.page and self.pages)
+        self.flag_btn.config(style="Accent.TButton" if here else "TButton",
+                             text=self._ic("flag", "Building here" if here else "Bookmark"))
+        if st and st.progress_page >= 0 and not here:
+            self.bm_label.config(text=f"Bookmark: {self.page_name(st.progress_page).lower()}")
+        else:
+            self.bm_label.config(text="")
+
+    # ---------------------------------------------------------------- sets
+    def _save_set_state(self):
+        if self.set_state:
+            self.library.save()
+
+    def close_manual(self):
+        """Back to the start screen."""
+        if not self.pages:
+            return
+        self.stop_search()
+        if self._index_state:
+            self._index_state["cancel"] = True
+        self._index_gen += 1
+        self._save_set_state()
+        self.books, self.pages, self.page = [], [], 0
+        self.set_state, self.index, self._uses, self._g_of = None, None, {}, {}
+        self.query = self.template = self.expected = None
+        self._parts_pages = None
+        self.results.clear()
+        self._refresh_results()
+        self._clear_preview()
+        self._set_summary(text="Open a manual to start.")
+        self.index_bar.pack_forget()
+        self._set_index_msg("")
+        self.file_label.config(text="No manual open")
+        self.page_total.config(text="/ –")
+        self.page_var.set("")
+        self.book_label.config(text="")
+        self.parts_grid.set_message("Open a manual to see all of its parts.")
+        self.settings.last_files = []
+        self.settings.save()
+        self.set_view("pages")
+        self._update_bookmark()
+        self.render()
+
+    # ---------------------------------------------------------- start screen
+    def _clear_empty(self):
+        for w in self._empty_widgets:
+            w.destroy()
+        self._empty_widgets = []
+
+    def _cover(self, s):
+        key = (s.key, C.DARK)
+        if key not in self._cover_imgs:
+            try:
+                im = Image.open(self.library.cover_path(s)).convert("RGB")
+                im.thumbnail((150, 150), Image.LANCZOS)
+                self._cover_imgs[key] = ImageTk.PhotoImage(im)
+            except Exception:
+                self._cover_imgs[key] = ImageTk.PhotoImage(icon.icon_image(96))
+        return self._cover_imgs[key]
+
     def _render_empty(self):
         c = self.canvas
         c.delete("all")
+        self._clear_empty()
         w, h = max(c.winfo_width(), 400), max(c.winfo_height(), 300)
-        self._empty_logo = ImageTk.PhotoImage(icon.icon_image(128))
-        c.create_image(w // 2, h // 2 - 90, image=self._empty_logo)
-        c.create_text(w // 2, h // 2 + 5, text="Open a LEGO instruction manual",
-                      font=self.fonts["title"], fill=C.TEXT)
-        c.create_text(w // 2, h // 2 + 38, fill=C.MUTED, font=self.fonts["body"], justify="center",
+        recent = self.library.recent(8)
+        fit = max(1, (w - 40) // 186)
+        recent = recent[:fit]
+        if recent:
+            top = max(24, h // 2 - 280)
+            logo, ty = 96, top + 48
+        else:
+            top = h // 2 - 154
+            logo, ty = 128, h // 2 - 90
+        self._empty_logo = ImageTk.PhotoImage(icon.icon_image(logo))
+        c.create_image(w // 2, ty, image=self._empty_logo)
+        y = ty + logo // 2 + 31
+        c.create_text(w // 2, y, text="Open a LEGO instruction manual", font=self.fonts["title"], fill=C.TEXT)
+        c.create_text(w // 2, y + 33, fill=C.MUTED, font=self.fonts["body"], justify="center",
                       text="A PDF from lego.com. For a set with several books, select all of them.")
         row = ttk.Frame(c)
         ttk.Button(row, text=self._ic("open", "Open manual…"), style="Accent.TButton",
                    command=self.ask_open).pack(side="left")
         ttk.Button(row, text=self._ic("download", "Download by set number…"),
                    command=self.ask_download).pack(side="left", padx=(10, 0))
-        c.create_window(w // 2, h // 2 + 85, window=row)
+        c.create_window(w // 2, y + 80, window=row)
+        self._empty_widgets.append(row)
+        if recent:
+            c.create_text(w // 2, y + 140, text="Recent sets", font=self.fonts["section"], fill=C.TEXT)
+            cards = tk.Frame(c, bg=C.VIEW_BG)
+            for s in recent:
+                self._recent_card(cards, s).pack(side="left", padx=8, anchor="n")
+            c.create_window(w // 2, y + 160, window=cards, anchor="n")
+            self._empty_widgets.append(cards)
         c.configure(scrollregion=(0, 0, w, h))
+
+    def _recent_card(self, parent, s):
+        F = self.fonts
+        card = tk.Frame(parent, bg=C.CARD, highlightthickness=1, highlightbackground=C.BORDER,
+                        cursor="hand2", width=170, height=250)
+        card.pack_propagate(False)
+        img = tk.Label(card, image=self._cover(s), bg=C.CARD, height=150)
+        img.pack(fill="x", padx=8, pady=(10, 6))
+        t = tk.Label(card, text=s.title, bg=C.CARD, fg=C.TEXT, font=F["semibold"], anchor="w")
+        t.pack(fill="x", padx=10)
+        books = f"{s.books} books · " if s.books > 1 else ""
+        sub = tk.Label(card, text=f"{books}{s.pages} pages", bg=C.CARD, fg=C.MUTED, font=F["small"], anchor="w")
+        sub.pack(fill="x", padx=10)
+        extra = []
+        if s.progress_page >= 0:
+            extra.append(f"Bookmark p. {s.progress_page + 1}")
+        n = sum(s.missing.values())
+        if n:
+            extra.append(f"{n} missing")
+        ex = tk.Label(card, text=" · ".join(extra), bg=C.CARD, fg=C.ACCENT, font=F["small"], anchor="w")
+        ex.pack(fill="x", padx=10)
+        ws = (card, img, t, sub, ex)
+        menu = tk.Menu(card, tearoff=False)
+        menu.add_command(label="Open", command=lambda: self.open_pdfs(s.paths))
+        menu.add_command(label="Remove from recent sets", command=lambda: (self.library.forget(s.key), self.render()))
+        for wdg in ws:
+            wdg.bind("<Button-1>", lambda e: self.open_pdfs(s.paths))
+            wdg.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+            wdg.bind("<Enter>", lambda e: [x.config(bg=C.HOVER_BG) for x in ws])
+            wdg.bind("<Leave>", lambda e: [x.config(bg=C.CARD) for x in ws])
+        return card
 
     def render(self):
         if not self.pages:
             self._render_empty()
             return
+        self._clear_empty()
         page = self.page_obj(self.page)
         margin = 24
         if self.zoom is None:
@@ -1185,6 +1920,7 @@ class App:
         c.configure(scrollregion=(0, 0, pix.w + ox + margin, pix.h + oy + margin))
         self.page_var.set(str(self.page + 1))
         self.book_label.config(text=self.page_name(self.page) if len(self.books) > 1 else "")
+        self._update_bookmark()
 
         t = self.template
         b, local = self.pages[self.page]
@@ -1262,12 +1998,9 @@ class App:
             if hit:
                 self.query = self.index.part_for(*hit)
         if self.query is not None:
-            pe = self.index.plist[self.query]
-            self.expected = pe.count
-            self.part_label.config(text=f"Part {pe.element_id}")
-            self.part_sub.config(text=f"{pe.count}× in the parts list")
-            self.start_search()
+            self._show_index_part(self.query)
             return
+        self._update_part_card()
         self.expected = self._parts_list_qty(self.books[b][1][local], rect) if b is not None else None
         self.part_label.config(text="Picked from the page")
         self.part_sub.config(text=f"{self.expected}× in the parts list" if self.expected else
@@ -1294,6 +2027,7 @@ class App:
         return best[1] if best else None
 
     def _clear_preview(self):
+        self.missing_row.pack_forget()
         self.preview.config(image="", height=5,
                             text="Drag a box around a part on the page.\n"
                                  "The parts list (button above the page) works best.")
@@ -1371,6 +2105,12 @@ class App:
             text = "Some pieces weren't recognised; they may be drawn from another angle."
         if maybe:
             text += f" {maybe} possible match{'es are' if maybe != 1 else ' is'} marked \"maybe\": check those yourself."
+        info = self.part_info(j)
+        if info["todo"] is not None:
+            text += (f" {info['todo']} still to come from your bookmark." if info["todo"]
+                     else " All of them come before your bookmark.")
+        if info["missing"]:
+            text += f" You're missing {info['missing']}."
         self._set_summary(sure, pe.count, maybe, text)
         self.render()
 
@@ -1488,7 +2228,7 @@ class App:
         self.canvas.focus_set()
 
     def _key_nav(self, e, d):
-        if isinstance(e.widget, (tk.Entry, ttk.Entry)):
+        if isinstance(e.widget, (tk.Entry, ttk.Entry)) or self.view_mode != "pages":
             return
         self.goto(self.page + d)
 
@@ -1506,8 +2246,11 @@ class App:
         self.stop_search()
         if self._index_state:
             self._index_state["cancel"] = True
+        if self._fullscreen:
+            self.root.attributes("-fullscreen", False)
         self.settings.geometry = "zoomed" if self.root.state() == "zoomed" else self.root.geometry()
         self.settings.save()
+        self._save_set_state()
         self.root.destroy()
 
 
