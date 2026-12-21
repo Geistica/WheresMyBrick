@@ -188,19 +188,35 @@ length number in the circle next to them (as text in newer manuals, as a
 picture in older ones). Left/right versions of a part are told apart by
 checking the mirror image.
 
+Size counts too: a manual draws the parts in its steps at one fixed scale
+compared with its parts list (about 1.29× in every set tested). The app works
+out that scale and uses it to tell apart parts that differ only in size, like
+a 1×2 and a 2×4 tile.
+
 The parts list quantities are used as a check: when a part is found more
 often than the list says and a look-alike less often, the doubtful entries
 are marked **maybe** for both instead of guessing.
 
-Tested on two sets ("exact" = the count found is exactly the parts list
-quantity):
+Tested on eight sets ("exact" = the count found is exactly the parts list
+quantity). The settings were only tuned on the first two:
 
-| Set | Pages | Different pieces | Exact |
-|---|---|---|---|
-| 9515 (Star Wars, 2 books) | 144 | 234 | 78% |
-| 42115 (Technic, 2 books) | 656 | 292 | 76% |
+| Set | Different pieces | Exact |
+|---|---|---|
+| 9515 (Star Wars, 2012) | 234 | 80% |
+| 42115 (Technic, 2020) | 292 | 79% |
+| 41395 (Friends, 2020) | 282 | 89% |
+| 76139 (Batman, 2019) | 495 | 84% |
+| 60215 (City, 2019) | 204 | 83% |
+| 21034 (Architecture, 2017) | 98 | 83% |
+| 7965 (Star Wars, 2011) | 249 | 82% |
+| 10497 (Icons, 2022) | 277 | 75% |
 
-Most of what's left on 9515 are minifigure parts (30 of the 51): the manual
+`evaluate.py` measures this again: put each set's PDFs in a folder of its own
+under `testset` and run `.venv\Scripts\python evaluate.py`.
+`make_examples.py` then collects matching picture pairs, for anyone who wants
+to train a better matcher.
+
+Most of what's left on 9515 are minifigure parts (30 of the 47): the manual
 shows minifigures already built, without a parts box, so there's nothing to
 find. The app says so for those parts ("Minifig part, shown built"). Other
 weak spots: pieces drawn very differently in the steps than in the parts

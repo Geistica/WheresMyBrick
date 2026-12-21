@@ -20,3 +20,6 @@ catalog/
 build/
 dist/
 *.spec
+
+# Test sets for evaluate.py (PDFs, readings and results)
+testset/

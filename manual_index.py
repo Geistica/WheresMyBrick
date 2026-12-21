@@ -155,6 +155,20 @@ def badge_similarity(a, b) -> float:
 TOL_MAX = 85.0
 
 
+FRAME = 6                     # px: the parts box outline with its soft edge
+
+
+def _is_frame(comp: np.ndarray) -> bool:
+    """Is this the outline of the parts box (straight top and sides, open inside)
+    instead of a part? The bottom is cut off at the label, so it isn't checked."""
+    h, w = comp.shape
+    if h < 40 or w < 40:
+        return False
+    t = FRAME
+    return bool(comp[:t].any(axis=0).mean() > 0.9 and comp[:, :t].any(axis=1).mean() > 0.85
+                and comp[:, -t:].any(axis=1).mean() > 0.85 and comp[t:-t, t:-t].mean() < 0.4)
+
+
 def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray] = None,
                     words=None) -> list[Entry]:
     """Cut out the part drawn above every "Nx" label on a page."""
@@ -196,6 +210,18 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
         fg[text[wy0:wy1, wx0:wx1] > 0] = 0
         fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         n, lab, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        # A part can touch the outline of its parts box: erase the outline, keep the rest
+        framed = False
+        for c in range(1, n):
+            x, y, cw, ch, _ = stats[c]
+            if _is_frame(lab[y:y + ch, x:x + cw] == c):
+                roi, own = fg[y:y + ch, x:x + cw], lab[y:y + ch, x:x + cw] == c
+                band = np.ones((ch, cw), bool)
+                band[FRAME:, FRAME:-FRAME] = False
+                roi[band & own] = 0
+                framed = True
+        if framed:
+            n, lab, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
         h_, w_ = fg.shape
         for c in range(1, n):
             x, y, cw, ch, area = stats[c]
@@ -334,7 +360,7 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
-CACHE_VERSION = 7
+CACHE_VERSION = 10
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -
@@ -346,6 +372,35 @@ BADGE_ONLY_PLIST = 0.15       # the other way round (a badge can be hidden in a 
 W_MIRROR = 1.0                # left/right parts: the mirror image fits better -> penalty
 MIRROR_MARGIN = 0.10          # ignore tiny differences (symmetric parts)
 MIRROR_TOP = 4                # check this many best candidates per entry
+POOL = 24                     # candidates kept per entry until size and mirror are checked
+
+
+# Size: a manual draws the parts in its steps at one fixed scale compared with its
+# parts list (about 1.29x in all 8 test sets), so the size tells a 1x2 tile from a
+# 2x4 one, which look the same once scaled to the same size.
+W_SIZE = 1.0
+SIZE_FREE = 0.08              # |log| size difference that costs nothing
+SIZE_CAP = 0.30               # most a wrong size can cost (a cut-out can go wrong)
+
+
+def _diag(e: "Entry") -> float:
+    return float(np.hypot(e.box[2] - e.box[0], e.box[3] - e.box[1]))
+
+
+def drawing_scale(steps, plist, pools) -> Optional[float]:
+    """log(size in the steps / size in the parts list), from the clear matches.
+    None if there are too few of them or the manual doesn't use one scale."""
+    r = [np.log(_diag(steps[i]) / _diag(plist[c[0][1]])) for i, c in enumerate(pools)
+         if c and c[0][0] > 0.5 and (len(c) < 2 or c[0][0] - c[1][0] > 0.15)]
+    if len(r) < 20:
+        return None
+    lo, mid, hi = np.percentile(r, [25, 50, 75])
+    return float(mid) if hi - lo < 0.12 else None
+
+
+def size_penalty(step, part, scale) -> float:
+    off = abs(np.log(_diag(step) / _diag(part)) - scale)
+    return min(SIZE_CAP, W_SIZE * max(0.0, off - SIZE_FREE))
 
 
 def mirror_gain(s: "Feat", p: "Feat") -> float:
@@ -530,6 +585,7 @@ def _init_pairs(plist):
 
 
 def _pairs_job(steps):
+    """First pass: the best POOL parts for each step entry, by picture."""
     res = []
     for s in steps:
         sf = Feat(s)
@@ -541,8 +597,16 @@ def _pairs_job(steps):
                 continue
             cands.append((pair_score(similarity(sf, pf)), j))
         cands.sort(reverse=True)
-        # left/right versions of a part look alike: check the best few mirrored
-        top = []
+        res.append(cands[:POOL])
+    return res
+
+
+def _mirror_job(items):
+    """Second pass: left/right versions of a part look alike, so check the best few
+    mirrored. items: [(step entry, candidates best first)]. Returns the top 3 each."""
+    res = []
+    for s, cands in items:
+        sf, top = Feat(s), []
         for sc, j in cands[:MIRROR_TOP]:
             g = mirror_gain(sf, _PL[j])
             if g > MIRROR_MARGIN:
@@ -595,7 +659,17 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
                     return None
                 cands += f.result()
                 if progress:
-                    progress(len(jobs) + int(len(jobs) * (k + 1) / len(chunks)), 2 * len(jobs))
+                    progress(len(jobs) + int(0.95 * len(jobs) * (k + 1) / len(chunks)), 2 * len(jobs))
+            scale = drawing_scale(steps, plist, cands)
+            if scale is not None:
+                cands = [sorted(((sc - size_penalty(e, plist[j], scale), j) for sc, j in c), reverse=True)
+                         for e, c in zip(steps, cands)]
+            items = list(zip(steps, cands))
+            cands = []
+            for f in [ex.submit(_mirror_job, items[i:i + 24]) for i in range(0, len(items), 24)]:
+                cands += f.result()
+            if progress:
+                progress(2 * len(jobs), 2 * len(jobs))
     for e in steps:          # step crops aren't needed after matching
         e.image = e.mask = None
     idx = Index(list(paths), plist, steps, cands)
