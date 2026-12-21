@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field, fields
 
 APP_NAME = "Where's My Brick?"
 APP_ID = "WheresMyBrick"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 REPO_URL = "https://github.com/Geistica/WheresMyBrick"
 
 FROZEN = getattr(sys, "frozen", False)
@@ -72,6 +72,8 @@ class Settings:
     strictness: float = 0.90
     workers: int = 0                      # 0 = automatic
     part_names: bool = True               # download part names from Rebrickable
+    step_mode: bool = False               # show the parts of the page below it
+    show_added: bool = True               # dashed box where a piece went on the model
     geometry: str = ""
 
     # ---------------------------------------------------------------- derived

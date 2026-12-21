@@ -17,6 +17,9 @@ lists every page that uses it, with the piece highlighted.
 - **All parts** view: every piece of the set with its name, searchable
 - **Missing pieces** list with the steps they block, ready to order
 - **Bookmark** the step you're building: see which pieces are still to come
+- **Step parts**: big pictures of every part on the page, missing ones in red
+- **Correct a wrong match** with a right-click; it's remembered for the set
+- **Added here**: a dashed box on the model where the piece went (an estimate)
 - Tells apart similar colours, Technic axle lengths and left/right parts
 - Recent sets on the start screen; reopens where you left off
 - Light and dark theme, and a single `.exe` that needs no Python
@@ -43,8 +46,9 @@ To build the exe yourself:
 .venv\Scripts\python build_exe.py
 ```
 
-The result is `dist\WheresMyBrick.exe` (about 140 MB, because it carries
-Python, OpenCV and the PDF library).
+The result is `dist\WheresMyBrick.exe` (about 77 MB, because it carries
+Python, OpenCV and the PDF library; parts of them the app doesn't use are
+left out, see `DROP` in `build_exe.py`).
 
 ### From source
 
@@ -110,7 +114,48 @@ Part names come from [Rebrickable](https://rebrickable.com/)'s free parts
 catalog (about 2 MB, downloaded once and refreshed monthly; can be turned off
 in Settings).
 
-## Building: bookmark and missing pieces
+## Correcting a wrong match
+
+![Picking the right part for a piece](docs/correct.png)
+
+Right-click a piece in a step's parts box:
+
+- **It's …** confirms one of the two parts when the match is a "maybe".
+- **This is a different part…** opens a list to pick from, likeliest first.
+  Choose **Not in the parts list** if none fits.
+- **Undo my correction** goes back to the automatic match.
+
+Counts, pages, step parts and the missing list follow at once. The other
+matches are checked against the parts list quantities again, so some of them
+may turn into "maybe" or stop being one. Corrections are remembered per set,
+and deleting the cache doesn't remove them.
+
+## Where a piece was added
+
+![The picked plate, with "added here" boxes on the model](docs/added.png)
+
+When you pick a piece, the pages that use it also get a dashed **added
+here** box on the model, where that piece went. LEGO doesn't record this in
+the PDF, so the app estimates it: it lines up the step's model picture with
+the previous step's, looks at what changed, and finds the piece's colour in
+there. When pieces of the same colour were added at once, each spot goes to
+the piece whose size fits it.
+
+It's an estimate, so it stays quiet when unsure: when the view turned or
+zoomed, a sub-build starts, or too much changed at once, no box is shown. On
+9515 book 1 about a third of the parts-box pieces get a box, and in a check
+by eye about 9 in 10 boxes were in the right place. Turn it off in Settings
+("Show where a piece was added on the model").
+
+## Building: step parts, bookmark and missing pieces
+
+![Step parts: the parts of the page, a missing one in red](docs/steps.png)
+
+- **Step parts** (button above the page, Ctrl+T): the parts of the page
+  shown, as big pictures below it. Click one to see where else it's used,
+  without leaving the page. Parts you marked as missing get a red frame, on
+  the page too, and **Next step with a missing piece** jumps to the next
+  page that needs one.
 
 - **Bookmark** (flag button above the page, Ctrl+B): mark the step you're
   building. Then each piece says how many are **still to come** from there
@@ -143,17 +188,23 @@ length number in the circle next to them (as text in newer manuals, as a
 picture in older ones). Left/right versions of a part are told apart by
 checking the mirror image.
 
+The parts list quantities are used as a check: when a part is found more
+often than the list says and a look-alike less often, the doubtful entries
+are marked **maybe** for both instead of guessing.
+
 Tested on two sets ("exact" = the count found is exactly the parts list
 quantity):
 
 | Set | Pages | Different pieces | Exact |
 |---|---|---|---|
-| 9515 (Star Wars, 2 books) | 144 | 234 | 76% |
-| 42115 (Technic, 2 books) | 656 | 292 | 68% |
+| 9515 (Star Wars, 2 books) | 144 | 234 | 78% |
+| 42115 (Technic, 2 books) | 656 | 292 | 76% |
 
-Checked by eye on 9515: 57 of 60 random matches were right. Weak spots:
-minifigure parts with different printed faces, and pieces drawn very
-differently in the steps than in the parts list.
+Most of what's left on 9515 are minifigure parts (30 of the 51): the manual
+shows minifigures already built, without a parts box, so there's nothing to
+find. The app says so for those parts ("Minifig part, shown built"). Other
+weak spots: pieces drawn very differently in the steps than in the parts
+list.
 
 ## Manuals without a text parts list
 
@@ -192,6 +243,7 @@ The app also remembers its window size and the picture search options.
 | Ctrl+O | Open manual |
 | Ctrl+D | Download a set |
 | Ctrl+P | Switch between pages and all parts |
+| Ctrl+T | Step parts on/off |
 | Ctrl+F | Parts list page (in All parts: search) |
 | Ctrl+B | Bookmark this page as where you're building |
 | Ctrl+M | Missing pieces |
@@ -213,6 +265,7 @@ The mouse wheel flips pages when the whole page is visible. Ctrl+wheel zooms.
 | File | What it does |
 |---|---|
 | `app.py` | The desktop app |
+| `where_added.py` | Estimates where a piece was added, by comparing a step with the one before |
 | `manual_index.py` | Reads the parts boxes and parts list of a manual |
 | `finder.py` | Picture search (also a command-line tool) |
 | `lego_download.py` | Finds and downloads manuals on lego.com |

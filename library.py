@@ -65,6 +65,7 @@ class SetState:
     last_page: int = 0                    # page shown when the set was closed
     progress_page: int = -1               # "I'm building here" bookmark (-1 = none)
     missing: dict = field(default_factory=dict)   # element ID -> pieces missing
+    corrections: dict = field(default_factory=dict)  # parts-box entry -> right element ID ("" = none)
 
     @property
     def cover_file(self) -> str:
@@ -86,6 +87,7 @@ class Library:
             for d in raw.get("sets", []):
                 s = SetState(**{k: v for k, v in d.items() if k in names})
                 s.missing = {str(k): int(v) for k, v in s.missing.items() if int(v) > 0}
+                s.corrections = {str(k): str(v) for k, v in s.corrections.items()}
                 self.sets[s.key] = s
         except (OSError, ValueError, TypeError):
             pass

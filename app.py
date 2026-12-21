@@ -25,6 +25,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 import cv2
+import numpy as np
 import pymupdf
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
@@ -34,6 +35,7 @@ import lego_download
 import library
 import manual_index
 import part_names
+import where_added
 import settings as cfg
 
 try:
@@ -89,7 +91,7 @@ ICONS = {  # Segoe Fluent Icons / MDL2 code points
     "open": "\uE8E5", "add": "\uE710", "prev": "\uE76B", "next": "\uE76C",
     "list": "\uE8FD", "zoom_in": "\uE8A3", "zoom_out": "\uE71F", "fit": "\uE9A6",
     "search": "\uE721", "stop": "\uE71A", "download": "\uE896", "settings": "\uE713",
-    "flag": "\uE7C1", "grid": "\uF0E2", "pages": "\uE8A5",
+    "flag": "\uE7C1", "grid": "\uF0E2", "pages": "\uE8A5", "steps": "\uE762",
 }
 
 
@@ -235,19 +237,26 @@ class ResultList(ttk.Frame):
                 self.canvas.yview_moveto(max(0.0, y0 - 0.05))
 
 
-class PartsGrid(tk.Frame):
-    """Every part of the set as a clickable tile, with search and filters."""
+MINIFIG_RE = re.compile(r"\b(Minifig|Torso|Legs|Hips|Hair|Headgear|Helmet|Neckwear|Cape|Weapon|Lightsaber|"
+                        r"Arm Mechanical|Leg Mechanical|Head Special)\b", re.I)
 
-    TILE_W, TILE_H, IMG_W, IMG_H = 156, 190, 132, 84
+
+class PartsGrid(tk.Frame):
+    """Every part of the set as a clickable tile, with search and filters.
+
+    Tiles are drawn on one canvas (not one widget each): a set with 300 parts
+    would otherwise need ~2000 windows, which takes seconds to show."""
+
+    TILE_W, TILE_H, IMG_W, IMG_H, GAP = 156, 190, 132, 84, 12
     FILTERS = ("All parts", "Still to come (from bookmark)", "Missing pieces")
 
     def __init__(self, master, app: "App"):
         super().__init__(master, bg=C.VIEW_BG)
         self.app = app
-        F = app.fonts
         bar = ttk.Frame(self, padding=(12, 8))
         bar.pack(side="top", fill="x")
-        ttk.Label(bar, text=app._ic("search", "")).pack(side="left") if app.has_icons else None
+        if app.has_icons:
+            ttk.Label(bar, text=ICONS["search"], font=app.fonts["icon"]).pack(side="left")
         self.search_var = tk.StringVar()
         self.search = ttk.Entry(bar, textvariable=self.search_var, width=30)
         self.search.pack(side="left", padx=(6, 0))
@@ -269,65 +278,36 @@ class PartsGrid(tk.Frame):
         self.canvas.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.inner = tk.Frame(self.canvas, bg=C.VIEW_BG)
-        self._win = self.canvas.create_window(0, 0, anchor="nw", window=self.inner)
-        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", self._on_resize)
-        for w in (self.canvas, self.inner):
-            w.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
-            w.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
-        self.empty = tk.Label(self.inner, text="", bg=C.VIEW_BG, fg=C.MUTED, font=F["body"], justify="center")
+        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
+        self.canvas.bind("<Leave>", lambda e: (self.canvas.unbind_all("<MouseWheel>"), self._hover(None)))
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Button-1>", self._on_click)
         self.tiles: dict[int, dict] = {}
         self._imgs: dict[int, ImageTk.PhotoImage] = {}
+        self._order: list[int] = []          # tiles shown, in grid order
+        self._hovered = None
         self.cols = 0
         self._after = None
+        self._message = ""
         self.set_message("Open a manual to see all of its parts.")
 
     # ------------------------------------------------------------ building
     def set_message(self, text):
-        for t in self.tiles.values():
-            t["frame"].destroy()
         self.tiles.clear()
-        self.empty.config(text=text)
-        self.empty.grid(row=0, column=0, padx=40, pady=60)
+        self._imgs.clear()
+        self._order = []
+        self._message = text
         self.count_label.config(text="")
         self._update_missing_btn()
-        self.after_idle(self._centre)
+        self._draw()
 
     def build(self):
-        """One tile per parts list entry of the open manual."""
-        idx = self.app.index
-        for t in self.tiles.values():
-            t["frame"].destroy()
-        self.tiles.clear()
-        self.empty.grid_forget()
-        F = self.app.fonts
-        for j, pe in enumerate(idx.plist):
-            f = tk.Frame(self.inner, bg=C.CARD, highlightthickness=1, highlightbackground=C.BORDER,
-                         cursor="hand2", width=self.TILE_W, height=self.TILE_H)
-            f.pack_propagate(False)
-            img = tk.Label(f, bg="white", image=self._image(j), bd=0)
-            img.pack(padx=8, pady=(8, 4))
-            top = tk.Frame(f, bg=C.CARD)
-            top.pack(fill="x", padx=8)
-            qty = tk.Label(top, text=f"{pe.count}×", bg=C.CARD, fg=C.TEXT, font=F["semibold"])
-            qty.pack(side="left")
-            eid = tk.Label(top, text=pe.element_id, bg=C.CARD, fg=C.MUTED, font=F["small"])
-            eid.pack(side="right")
-            name = tk.Label(f, text="", bg=C.CARD, fg=C.TEXT, font=F["small"], wraplength=self.TILE_W - 22,
-                            justify="left", anchor="w", height=2)
-            name.pack(fill="x", padx=8)
-            state = tk.Label(f, text="", bg=C.CARD, fg=C.MUTED, font=F["small"], anchor="w")
-            state.pack(fill="x", padx=8, pady=(0, 6))
-            ws = (f, img, top, qty, eid, name, state)
-            for w in ws:
-                w.bind("<Button-1>", lambda e, j=j: self.app.select_part(j))
-                w.bind("<Enter>", lambda e, j=j: self._hover(j, True))
-                w.bind("<Leave>", lambda e, j=j: self._hover(j, False))
-                w.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel), add="+")
-            self.tiles[j] = dict(frame=f, name=name, state=state, bgw=(f, top, qty, eid, name, state), text="")
-            self.refresh(j)
-        self.cols = 0
+        """One tile per parts list entry of the open manual (drawn when shown)."""
+        self.tiles = {j: {} for j in range(len(self.app.index.plist))}
+        self._imgs.clear()
+        self._message = ""
+        self.refresh()
         self.relayout()
 
     def _image(self, j):
@@ -343,32 +323,35 @@ class PartsGrid(tk.Frame):
         return self._imgs[j]
 
     def refresh(self, j=None):
-        """Update name and status lines (all tiles, or one)."""
+        """Update the name and status lines (all tiles, or one)."""
         for k in ([j] if j is not None else list(self.tiles)):
-            t = self.tiles.get(k)
-            if not t:
+            if k not in self.tiles:
                 continue
             info = self.app.part_info(k)
-            t["name"].config(text=self._fit(info["name"]) or " ")
             if info["missing"]:
-                t["state"].config(text=f"{info['missing']} missing", fg=C.WARN)
-            elif info["todo"] is not None and info["found"]:
-                t["state"].config(text=f"{info['todo']} still to come" if info["todo"] else "All built",
-                                  fg=C.ACCENT if info["todo"] else C.MUTED)
+                state, colour = f"{info['missing']} missing", "WARN"
+            elif not info["found"]:
+                state, colour = ("Minifig part, shown built" if info["minifig"]
+                                 else "Not found in steps"), "MUTED"
+            elif info["todo"] is not None:
+                state, colour = (f"{info['todo']} still to come", "ACCENT") if info["todo"] else ("All built", "MUTED")
             else:
-                pages = info["pages"]
-                t["state"].config(text=f"On {pages} page{'s' if pages != 1 else ''}" if pages else "Not found in steps",
-                                  fg=C.MUTED)
-            t["text"] = f"{self.app.index.plist[k].element_id} {info['name']}".lower()
-            t["info"] = info
+                p = info["pages"]
+                state, colour = f"On {p} page{'s' if p != 1 else ''}", "MUTED"
+            self.tiles[k] = dict(info=info, state=state, colour=colour, name=self._fit(info["name"]),
+                                 text=f"{self.app.index.plist[k].element_id} {info['name']}".lower())
         self._update_missing_btn()
+        if j is not None and j in self._order:
+            self._draw_tile(self._order.index(j), j)
 
-    def _fit(self, text, lines=2):
+    def _fit(self, text, lines=2, width=None):
         """Shorten a name to fit the tile in `lines` lines."""
+        if not text:
+            return ""
         font = tkfont.Font(font=self.app.fonts["small"])
-        width = self.TILE_W - 22 - 16      # Tk wraps a little earlier than measured
+        width = width or self.TILE_W - 22 - 16      # Tk wraps a little earlier than measured
 
-        def wrapped(t):            # number of lines the label will need (word wrap)
+        def wrapped(t):                    # number of lines the text will need (word wrap)
             n, line = 1, ""
             for word in t.split():
                 trial = f"{line} {word}".strip()
@@ -395,15 +378,10 @@ class PartsGrid(tk.Frame):
         self._after = self.after(150, self.relayout)
 
     def _on_resize(self, e):
-        cols = max(1, (e.width - 16) // (self.TILE_W + 12))
-        if cols != self.cols and self.tiles:
-            self.relayout()
-        self._centre()
-
-    def _centre(self):
-        width = max(self.canvas.winfo_width(), 300)
-        used = self.cols * (self.TILE_W + 12) if self.tiles and self.cols else self.inner.winfo_reqwidth()
-        self.canvas.coords(self._win, max(0, (width - used) // 2), 0)
+        cols = max(1, (e.width - 16) // (self.TILE_W + self.GAP))
+        if cols != self.cols or not self.tiles:
+            self.cols = cols
+            self._draw()
 
     def visible(self) -> list[int]:
         q = self.search_var.get().strip().lower()
@@ -411,7 +389,7 @@ class PartsGrid(tk.Frame):
         out = []
         for j, t in self.tiles.items():
             info = t.get("info") or {}
-            if q and not all(word in t["text"] for word in q.split()):
+            if q and not all(word in t.get("text", "") for word in q.split()):
                 continue
             if mode == 1 and not info.get("todo"):
                 continue
@@ -422,46 +400,357 @@ class PartsGrid(tk.Frame):
 
     def relayout(self):
         self._after = None
-        if not self.tiles:
-            return
-        width = max(self.canvas.winfo_width(), 300)
-        self.cols = max(1, (width - 16) // (self.TILE_W + 12))
-        for t in self.tiles.values():
-            t["frame"].grid_forget()
-        vis = self.visible()
-        for n, j in enumerate(vis):
-            self.tiles[j]["frame"].grid(row=n // self.cols, column=n % self.cols, padx=6, pady=6, sticky="n")
-        mode = self.filter_var.get()
-        if not vis:
-            self.empty.config(text="No parts match." if self.search_var.get().strip() else
-                              "No missing pieces marked yet. Pick a part and set \"I'm missing\" on the right."
-                              if mode == self.FILTERS[2] else
-                              "Set a bookmark first: go to the step you're building and press the flag "
-                              "button (Ctrl+B)." if mode == self.FILTERS[1] and
-                              (not self.app.set_state or self.app.set_state.progress_page < 0) else
-                              "Nothing left to build after your bookmark.")
-            self.empty.grid(row=0, column=0, columnspan=self.cols, padx=40, pady=60)
-        else:
-            self.empty.grid_forget()
-        self.count_label.config(text=f"{len(vis)} of {len(self.tiles)} parts")
+        self._order = self.visible() if self.tiles else []
+        if self.tiles:
+            self.count_label.config(text=f"{len(self._order)} of {len(self.tiles)} parts")
+        self._draw()
         self.canvas.yview_moveto(0)
-        self._centre()
-        # Windows doesn't always repaint tiles that moved: hide and show the grid once
-        self.canvas.itemconfigure(self._win, state="hidden")
-        self.canvas.update_idletasks()
-        self.canvas.itemconfigure(self._win, state="normal")
 
-    def _hover(self, j, on):
-        t = self.tiles.get(j)
-        if t:
-            bg = C.HOVER_BG if on else C.CARD
-            for w in t["bgw"]:
-                w.config(bg=bg)
+    def _origin(self):
+        width = max(self.canvas.winfo_width(), 300)
+        self.cols = max(1, (width - 16) // (self.TILE_W + self.GAP))
+        used = self.cols * (self.TILE_W + self.GAP) - self.GAP
+        return max(8, (width - used) // 2), 10
+
+    def _draw(self):
+        c = self.canvas
+        c.delete("all")
+        self._hovered = None
+        width = max(c.winfo_width(), 300)
+        if not self._order:
+            msg = self._message
+            if self.tiles:
+                mode = self.filter_var.get()
+                st = self.app.set_state
+                msg = ("No parts match." if self.search_var.get().strip() else
+                       "No missing pieces marked yet. Pick a part and set \"I'm missing\" on the right."
+                       if mode == self.FILTERS[2] else
+                       "Set a bookmark first: go to the step you're building and press the flag "
+                       "button (Ctrl+B)." if mode == self.FILTERS[1] and (not st or st.progress_page < 0) else
+                       "Nothing left to build after your bookmark.")
+            c.create_text(width // 2, 80, text=msg, fill=C.MUTED, font=self.app.fonts["body"],
+                          justify="center", width=min(width - 40, 560))
+            c.configure(scrollregion=(0, 0, width, 200))
+            return
+        for n, j in enumerate(self._order):
+            self._draw_tile(n, j)
+        x0, y0 = self._origin()
+        rows = (len(self._order) + self.cols - 1) // self.cols
+        c.configure(scrollregion=(0, 0, width, y0 + rows * (self.TILE_H + self.GAP) + 4))
+
+    def _tile_xy(self, n):
+        x0, y0 = self._origin()
+        return (x0 + (n % self.cols) * (self.TILE_W + self.GAP),
+                y0 + (n // self.cols) * (self.TILE_H + self.GAP))
+
+    def _draw_tile(self, n, j, hover=False):
+        c, F, t = self.canvas, self.app.fonts, self.tiles[j]
+        tag = f"t{j}"
+        c.delete(tag)
+        x, y = self._tile_xy(n)
+        W, H = self.TILE_W, self.TILE_H
+        pe = self.app.index.plist[j]
+        c.create_rectangle(x, y, x + W, y + H, fill=C.HOVER_BG if hover else C.CARD, outline=C.BORDER,
+                           tags=(tag, "card"))
+        c.create_image(x + W // 2, y + 8, image=self._image(j), anchor="n", tags=tag)
+        c.create_text(x + 10, y + 108, text=f"{pe.count}×", anchor="w", fill=C.TEXT, font=F["semibold"], tags=tag)
+        c.create_text(x + W - 10, y + 108, text=pe.element_id, anchor="e", fill=C.MUTED, font=F["small"], tags=tag)
+        c.create_text(x + 10, y + 122, text=t["name"], anchor="nw", fill=C.TEXT, font=F["small"],
+                      width=W - 22, tags=tag)
+        c.create_text(x + 10, y + H - 14, text=t["state"], anchor="w", fill=getattr(C, t["colour"]),
+                      font=F["small"], width=W - 18, tags=tag)
+
+    def _tile_at(self, ex, ey):
+        if not self._order:
+            return None
+        x, y = self.canvas.canvasx(ex), self.canvas.canvasy(ey)
+        x0, y0 = self._origin()
+        col, row = int((x - x0) // (self.TILE_W + self.GAP)), int((y - y0) // (self.TILE_H + self.GAP))
+        if not (0 <= col < self.cols) or row < 0:
+            return None
+        if (x - x0) % (self.TILE_W + self.GAP) > self.TILE_W or (y - y0) % (self.TILE_H + self.GAP) > self.TILE_H:
+            return None
+        n = row * self.cols + col
+        return n if n < len(self._order) else None
+
+    def _hover(self, n):
+        if n == self._hovered:
+            return
+        old, self._hovered = self._hovered, n
+        if old is not None and old < len(self._order):
+            self._draw_tile(old, self._order[old])
+        if n is not None:
+            self._draw_tile(n, self._order[n], hover=True)
+        self.canvas.config(cursor="hand2" if n is not None else "")
+
+    def _on_motion(self, e):
+        self._hover(self._tile_at(e.x, e.y))
+
+    def _on_click(self, e):
+        n = self._tile_at(e.x, e.y)
+        if n is not None:
+            self.app.select_part(self._order[n])
 
     def _wheel(self, e):
         top, bottom = self.canvas.yview()
         if not (top <= 0 and bottom >= 1):
             self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        self._hover(self._tile_at(e.x_root - self.canvas.winfo_rootx(), e.y_root - self.canvas.winfo_rooty()))
+
+
+def _dashed_rect(d: ImageDraw.ImageDraw, box, fill, width=3, dash=9, gap=6):
+    x0, y0, x1, y1 = box
+    for (ax, ay, bx, by) in ((x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0)):
+        length = max(abs(bx - ax), abs(by - ay))
+        n = 0.0
+        while n < length:
+            m = min(n + dash, length)
+            t0, t1 = n / length, m / length
+            d.line((ax + (bx - ax) * t0, ay + (by - ay) * t0, ax + (bx - ax) * t1, ay + (by - ay) * t1),
+                   fill=fill, width=width)
+            n += dash + gap
+
+
+class StepStrip(tk.Frame):
+    """Step mode: large pictures of every part used on the page shown, below it.
+    Parts marked as missing get a red frame."""
+
+    TILE_W, TILE_H, IMG_W, IMG_H, GAP = 150, 168, 134, 96, 10
+
+    def __init__(self, master, app: "App"):
+        super().__init__(master, bg=C.CARD)
+        self.app = app
+        F = app.fonts
+        tk.Frame(self, bg=C.BORDER, height=1).pack(side="top", fill="x")
+        bar = tk.Frame(self, bg=C.CARD)
+        bar.pack(side="top", fill="x", padx=12, pady=(6, 0))
+        tk.Label(bar, text="Parts on this page", bg=C.CARD, fg=C.TEXT, font=F["section"]).pack(side="left")
+        self.sub = tk.Label(bar, text="", bg=C.CARD, fg=C.MUTED, font=F["small"])
+        self.sub.pack(side="left", padx=(10, 0), pady=(2, 0))
+        self.next_btn = ttk.Button(bar, text="Next step with a missing piece ▶", command=app.next_missing_step)
+        self.next_btn.pack(side="right")
+        self.canvas = tk.Canvas(self, bg=C.CARD, highlightthickness=0, bd=0, height=self.TILE_H + 18)
+        sb = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(xscrollcommand=sb.set)
+        self.canvas.pack(side="top", fill="x", padx=4)
+        sb.pack(side="top", fill="x", pady=(0, 2))
+        self.canvas.bind("<Button-1>", self._on_click)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", lambda e: self.canvas.config(cursor=""))
+        self.canvas.bind("<MouseWheel>", lambda e: self.canvas.xview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self._imgs: dict[int, ImageTk.PhotoImage] = {}
+        self.items: list[dict] = []
+
+    def _image(self, j):
+        if j not in self._imgs:
+            pe = self.app.index.plist[j]
+            im = Image.new("RGB", (self.IMG_W, self.IMG_H), "white")
+            if pe.image is not None:
+                part = Image.fromarray(cv2.cvtColor(pe.image, cv2.COLOR_BGR2RGB))
+                s = min(self.IMG_W / part.width, self.IMG_H / part.height, 2.2)
+                part = part.resize((max(1, int(part.width * s)), max(1, int(part.height * s))), Image.LANCZOS)
+                im.paste(part, ((self.IMG_W - part.width) // 2, (self.IMG_H - part.height) // 2))
+            self._imgs[j] = ImageTk.PhotoImage(im)
+        return self._imgs[j]
+
+    def clear_images(self):
+        self._imgs.clear()
+
+    def show(self, items, text=""):
+        """items: [dict(j, count, sure, missing, name)]"""
+        self.items = items
+        c, F = self.canvas, self.app.fonts
+        c.delete("all")
+        if not items:
+            c.create_text(16, (self.TILE_H + 16) // 2, anchor="w", fill=C.MUTED, font=F["body"],
+                          text=text or "No parts boxes on this page.")
+            c.configure(scrollregion=(0, 0, 10, 10))
+            self.sub.config(text="")
+            return
+        W, H = self.TILE_W, self.TILE_H
+        for n, it in enumerate(items):
+            x, y = 8 + n * (W + self.GAP), 8
+            red = it["missing"] > 0
+            c.create_rectangle(x, y, x + W, y + H, fill=C.CARD, width=3 if red else 1,
+                               outline="#d13438" if red else (C.WARN if not it["sure"] else C.BORDER),
+                               dash=() if it["sure"] or red else (4, 3))
+            c.create_image(x + W // 2, y + 6, image=self._image(it["j"]), anchor="n")
+            c.create_text(x + 10, y + 118, anchor="w", text=f"{it['count']}×", fill=C.TEXT, font=F["title"])
+            tag = (f"{it['missing']} missing" if red else "maybe" if not it["sure"] else "")
+            if tag:
+                c.create_text(x + W - 10, y + 118, anchor="e", text=tag, font=F["semibold"],
+                              fill="#d13438" if red else C.WARN)
+            c.create_text(x + 10, y + 134, anchor="nw", width=W - 16, fill=C.MUTED, font=F["small"],
+                          text=self.app.parts_grid._fit(it["name"]) or self.app.index.plist[it["j"]].element_id)
+        pieces = sum(it["count"] for it in items if it["sure"])
+        missing = sum(1 for it in items if it["missing"])
+        self.sub.config(text=f"{len(items)} part{'s' if len(items) != 1 else ''}, {pieces} piece{'s' if pieces != 1 else ''}"
+                             + (f" · {missing} marked missing" if missing else "")
+                             + " · click one to see where else it's used")
+        c.configure(scrollregion=(0, 0, 16 + len(items) * (W + self.GAP), H + 16))
+        c.xview_moveto(0)
+
+    def _at(self, e):
+        x = self.canvas.canvasx(e.x) - 8
+        n = int(x // (self.TILE_W + self.GAP))
+        if x < 0 or x % (self.TILE_W + self.GAP) > self.TILE_W or n >= len(self.items):
+            return None
+        return n
+
+    def _on_motion(self, e):
+        self.canvas.config(cursor="hand2" if self._at(e) is not None else "")
+
+    def _on_click(self, e):
+        n = self._at(e)
+        if n is not None:
+            self.app.select_part(self.items[n]["j"], navigate=False)
+
+
+class CorrectDialog:
+    """Pick the right part for a parts-box entry that was matched wrongly."""
+
+    TW, TH, IW, IH, GAP = 138, 154, 118, 70, 8
+
+    def __init__(self, app: "App", i: int):
+        self.app, self.i = app, i
+        self.top = top = tk.Toplevel(app.root)
+        top.title("Which part is it?")
+        top.transient(app.root)
+        top.configure(bg=app.bg)
+        top.iconphoto(False, app._icon)
+        dark_title_bar(top, C.DARK)
+        f = ttk.Frame(top, padding=20)
+        f.pack(fill="both", expand=True)
+        e = app.index.steps[i]
+        crop = app.entry_picture(i)
+        head = ttk.Frame(f)
+        head.pack(fill="x")
+        s = min(200 / crop.width, 100 / crop.height, 3.0)
+        self._crop = ImageTk.PhotoImage(crop.resize((max(1, int(crop.width * s)), max(1, int(crop.height * s))),
+                                                    Image.LANCZOS))
+        tk.Label(head, image=self._crop, bg=app.bg, bd=0).pack(side="left", padx=(0, 16))
+        txt = ttk.Frame(head)
+        txt.pack(side="left", fill="x", expand=True)
+        where = app.page_name(app._g_of[(e.book, e.page)])
+        ttk.Label(txt, text=f"{e.count}× on {where[0].lower() + where[1:]}", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(txt, style="Muted.TLabel", wraplength=440, justify="left",
+                  text="Click the right part. The likeliest ones come first, then parts of a similar "
+                       "colour. The app remembers your choice for this set.").pack(anchor="w", pady=(2, 0))
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(14, 8))
+        self.var = tk.StringVar()
+        ent = ttk.Entry(bar, textvariable=self.var, width=30)
+        ent.pack(side="left")
+        ttk.Label(bar, text="element ID, name or colour", style="Muted.TLabel").pack(side="left", padx=8)
+        self.var.trace_add("write", lambda *_: self.draw())
+        # buttons first, so a small window never cuts them off
+        btns = ttk.Frame(f)
+        btns.pack(side="bottom", fill="x", pady=(12, 0))
+        ttk.Button(btns, text="Not in the parts list", command=lambda: self.choose(-1)).pack(side="left")
+        ttk.Button(btns, text="Cancel", command=top.destroy).pack(side="right")
+        body = ttk.Frame(f)
+        body.pack(fill="both", expand=True)
+        w = 5 * (self.TW + self.GAP) + self.GAP
+        self.canvas = c = tk.Canvas(body, width=w, height=3 * (self.TH + self.GAP), bg=C.VIEW_BG,
+                                    highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(body, orient="vertical", command=c.yview)
+        c.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        c.pack(side="left", fill="both", expand=True)
+        c.bind("<Button-1>", self._click)
+        c.bind("<Motion>", lambda ev: c.config(cursor="hand2" if self._at(ev) is not None else ""))
+        c.bind("<Configure>", lambda ev: self.draw())
+        top.bind("<MouseWheel>", self._wheel)
+        top.bind("<Escape>", lambda ev: top.destroy())
+        self._imgs = {}
+        self.current = {j for j, _ in app.index._entry_parts(i)}
+        self.order = self._ranked(crop)
+        self.shown = []
+        self.draw()
+        top.update_idletasks()
+        r = app.root
+        x = r.winfo_rootx() + (r.winfo_width() - top.winfo_reqwidth()) // 2
+        top.geometry(f"+{max(x, 0)}+{max(r.winfo_rooty() + 60, 0)}")
+        ent.focus_set()
+        top.grab_set()
+
+    @staticmethod
+    def _colour(rgb):
+        """Main colour of a part picture (Lab), without its background."""
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype("float32")
+        edge = np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])
+        px = lab[np.sqrt(((lab - np.median(edge, axis=0)) ** 2).sum(2)) > 22]
+        return np.median(px if len(px) >= 10 else lab.reshape(-1, 3), axis=0)
+
+    def _ranked(self, crop):
+        idx = self.app.index
+        first = [k for _, k in idx.cands[self.i]]
+        col = self._colour(np.asarray(crop))
+        dist = {}
+        for j, pe in enumerate(idx.plist):
+            dist[j] = (float(np.linalg.norm(self._colour(cv2.cvtColor(pe.image, cv2.COLOR_BGR2RGB)) - col))
+                       if pe.image is not None and pe.image.size else 1e9)
+        return first + sorted((j for j in dist if j not in first), key=dist.get)
+
+    def _image(self, j):
+        if j not in self._imgs:
+            im = Image.new("RGB", (self.IW, self.IH), "white")
+            pe = self.app.index.plist[j]
+            if pe.image is not None:
+                part = Image.fromarray(cv2.cvtColor(pe.image, cv2.COLOR_BGR2RGB))
+                s = min(self.IW / part.width, self.IH / part.height, 1.6)
+                part = part.resize((max(1, int(part.width * s)), max(1, int(part.height * s))), Image.LANCZOS)
+                im.paste(part, ((self.IW - part.width) // 2, (self.IH - part.height) // 2))
+            self._imgs[j] = ImageTk.PhotoImage(im)
+        return self._imgs[j]
+
+    def draw(self):
+        c, app, F = self.canvas, self.app, self.app.fonts
+        words = self.var.get().lower().split()
+        self.shown = [j for j in self.order
+                      if all(w in f"{app.index.plist[j].element_id} {app.name_of(app.index.plist[j].element_id)}".lower()
+                             for w in words)]
+        self.cols = max(1, (max(c.winfo_width(), c.winfo_reqwidth()) - self.GAP) // (self.TW + self.GAP))
+        c.delete("all")
+        for n, j in enumerate(self.shown):
+            x = self.GAP + (n % self.cols) * (self.TW + self.GAP)
+            y = self.GAP + (n // self.cols) * (self.TH + self.GAP)
+            pe, info, now = app.index.plist[j], app.part_info(j), j in self.current
+            c.create_rectangle(x, y, x + self.TW, y + self.TH, fill=C.CARD, width=2 if now else 1,
+                               outline=C.ACCENT if now else C.BORDER)
+            c.create_image(x + self.TW // 2, y + 6, image=self._image(j), anchor="n")
+            c.create_text(x + 8, y + 86, anchor="w", text=pe.element_id, fill=C.MUTED, font=F["small"])
+            c.create_text(x + 8, y + 95, anchor="nw", width=self.TW - 12, fill=C.TEXT, font=F["small"],
+                          text=app.parts_grid._fit(info["name"], width=self.TW - 32))
+            c.create_text(x + 8, y + self.TH - 11, anchor="w", font=F["small"], fill=C.ACCENT if now else C.MUTED,
+                          text="Matched now" if now else f"Found {info['found']} of {pe.count}")
+        if not self.shown:
+            c.create_text(16, 20, anchor="nw", text="No part matches that search.", fill=C.MUTED, font=F["body"])
+        rows = -(-len(self.shown) // self.cols)
+        c.configure(scrollregion=(0, 0, 10, max(rows * (self.TH + self.GAP) + self.GAP, c.winfo_height())))
+        c.yview_moveto(0)
+
+    def _at(self, ev):
+        x, y = self.canvas.canvasx(ev.x) - self.GAP, self.canvas.canvasy(ev.y) - self.GAP
+        col, row = int(x // (self.TW + self.GAP)), int(y // (self.TH + self.GAP))
+        if (x < 0 or y < 0 or col >= self.cols or x % (self.TW + self.GAP) > self.TW
+                or y % (self.TH + self.GAP) > self.TH):
+            return None
+        n = row * self.cols + col
+        return self.shown[n] if n < len(self.shown) else None
+
+    def _click(self, ev):
+        j = self._at(ev)
+        if j is not None:
+            self.choose(j)
+
+    def _wheel(self, ev):
+        self.canvas.yview_scroll(-1 if ev.delta > 0 else 1, "units")
+        return "break"
+
+    def choose(self, j):
+        self.top.destroy()
+        self.app.correct_entry(self.i, j)
 
 
 class MissingDialog:
@@ -832,6 +1121,13 @@ class SettingsDialog:
         ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
                   text="Names come from Rebrickable's free parts catalog (about 2 MB, downloaded "
                        "once and refreshed monthly).").pack(anchor="w", pady=(2, 0))
+        self.added_var = tk.BooleanVar(value=st.show_added)
+        ttk.Checkbutton(card, text="Show where a piece was added on the model", variable=self.added_var,
+                        style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton",
+                        command=self._set_added).pack(anchor="w", pady=(8, 0))
+        ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
+                  text="An estimate from comparing each step with the one before. Shown as a dashed "
+                       "box, only where the app is fairly sure.").pack(anchor="w", pady=(2, 0))
 
         # ---- speed
         card = self._card(f, "Speed")
@@ -870,7 +1166,7 @@ class SettingsDialog:
         self.link.bind("<Button-1>", lambda e: __import__("webbrowser").open(cfg.REPO_URL))
         ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
                   text="Keyboard: Ctrl+O open · Ctrl+D download · Ctrl+P all parts · Ctrl+F parts list "
-                       "(search in All parts) · Ctrl+B bookmark · Ctrl+M missing pieces · Ctrl+W close · "
+                       "(search in All parts) · Ctrl+T step parts · Ctrl+B bookmark · Ctrl+M missing pieces · Ctrl+W close · "
                        "Ctrl +/−/0 zoom · F11 full screen").pack(anchor="w", pady=(6, 0))
         ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
                   text="Part names: rebrickable.com. LEGO® is a trademark of the LEGO Group, which does "
@@ -945,6 +1241,11 @@ class SettingsDialog:
             self.app.root.after(400, self.app._poll_catalog)
         self.app._names_ready()
 
+    def _set_added(self):
+        self.app.settings.show_added = bool(self.added_var.get())
+        self._changed()
+        self.app.render()
+
     def _set_workers(self):
         v = self.workers_var.get()
         self.app.settings.workers = 0 if v.startswith("Auto") else int(v)
@@ -985,6 +1286,7 @@ class SettingsDialog:
         self.folder_var.set(new.manuals_folder)
         self.reopen_var.set(new.reopen_last)
         self.names_var.set(new.part_names)
+        self.added_var.set(new.show_added)
         self.workers_var.set(self._worker_values[0])
         self.app.colour_var.set(new.same_colour)
         self.app.thr_var.set(new.strictness)
@@ -1043,6 +1345,7 @@ class App:
         self.set_state: library.SetState | None = None
         self.catalog = part_names.Catalog(cfg.CATALOG_DIR)
         self._uses: dict = {}             # parts list index -> [(entry, sure)]
+        self._piece_menu = None
         self._g_of: dict = {}             # (book, local page) -> global page
         self.view_mode = "pages"          # pages | parts
         self._empty_widgets = []
@@ -1178,7 +1481,7 @@ class App:
         self.index_label.pack(side="left", padx=(14, 8), pady=4)
         self.index_bar = ttk.Progressbar(sbar, mode="determinate", length=160)
         tk.Label(sbar, text="Drag a box around a part · ←/→ page · Ctrl+P all parts · Ctrl+F parts list · "
-                            "Ctrl+B bookmark · F11 full screen",
+                            "Ctrl+T step parts · Ctrl+B bookmark · F11 full screen",
                  bg=self.bg, fg=C.MUTED, font=F["small"]).pack(side="right", padx=14)
 
         body = tk.Frame(self.root, bg=self.bg)
@@ -1297,8 +1600,12 @@ class App:
                    command=lambda: self.goto(self.page + 1)).pack(side="left", padx=(6, 0))
         self.book_label = ttk.Label(tb, text="", style="Muted.TLabel")
         self.book_label.pack(side="left", padx=(12, 0))
+        self.step_var = tk.BooleanVar(value=self.settings.step_mode)
+        ttk.Checkbutton(tb, text=self._ic("steps", "Step parts"), variable=self.step_var,
+                        style="Toggle.TButton" if sv_ttk else "Toolbutton",
+                        command=self.toggle_step_mode).pack(side="left", padx=(14, 0))
         self.flag_btn = ttk.Button(tb, text=self._ic("flag", "Bookmark"), command=self.mark_progress)
-        self.flag_btn.pack(side="left", padx=(14, 0))
+        self.flag_btn.pack(side="left", padx=(8, 0))
         self.bm_label = tk.Label(tb, text="", fg=C.MUTED, font=F["small"], cursor="hand2",
                                  bg=ttk.Style().lookup("TFrame", "background") or self.bg)
         self.bm_label.pack(side="left", padx=(8, 0))
@@ -1319,6 +1626,9 @@ class App:
         vs = ttk.Scrollbar(cf, orient="vertical", command=self.canvas.yview)
         hs = ttk.Scrollbar(cf, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+        self.step_strip = StepStrip(cf, self)
+        if self.settings.step_mode:
+            self.step_strip.pack(side="bottom", fill="x")
         vs.pack(side="right", fill="y")
         hs.pack(side="bottom", fill="x")
         self.canvas.pack(fill="both", expand=True)
@@ -1326,11 +1636,13 @@ class App:
         self.canvas.bind("<ButtonPress-1>", self._drag_start)
         self.canvas.bind("<B1-Motion>", self._drag_move)
         self.canvas.bind("<ButtonRelease-1>", self._drag_end)
+        self.canvas.bind("<Button-3>", self._on_right_click)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
         self.canvas.bind("<Configure>", lambda e: self.zoom is None and self.render())
         for key, d in (("<Left>", -1), ("<Right>", 1), ("<Prior>", -1), ("<Next>", 1)):
             self.root.bind(key, lambda e, d=d: self._key_nav(e, d))
         self._hit_font = _pil_font(13, bold=True)
+        self._small_font = _pil_font(11, bold=True)
 
     def _show_opts(self, open_):
         """Fold the picture search settings in or out."""
@@ -1512,7 +1824,12 @@ class App:
                                         "so there's no parts overview. Picture search still works.")
         else:
             self.index = idx
+            idx.set_corrections(self.set_state.corrections if self.set_state else {})
+            self.where = where_added.WhereAdded([path for path, _ in self.books], idx.steps)
             self._uses = idx.all_uses()
+            self._build_page_parts()
+            if self.settings.step_mode:
+                self.render()
             self.parts_grid.build()
             self.thr_hint.config(text=self.THR_HINT_INDEX)
             self._show_opts(False)
@@ -1583,6 +1900,7 @@ class App:
         bind("<Control-f> <Control-F>", self._ctrl_f)
         bind("<Control-p> <Control-P>", lambda: self.set_view("parts" if self.view_mode == "pages" else "pages"))
         bind("<Control-b> <Control-B>", self.mark_progress)
+        bind("<Control-t> <Control-T>", self.toggle_step_mode)
         bind("<Control-m> <Control-M>", self.ask_missing)
         bind("<Control-w> <Control-W>", self.close_manual)
         bind("<Control-comma>", self.ask_settings)
@@ -1635,9 +1953,11 @@ class App:
         todo = None
         if st and st.progress_page >= 0:
             todo = sum(e.count for e, g in uses if g >= st.progress_page)
-        return dict(name=self.name_of(pe.element_id), pages=len({g for _, g in uses}),
+        name = self.name_of(pe.element_id)
+        return dict(name=name, pages=len({g for _, g in uses}),
                     found=sum(e.count for e, _ in uses), todo=todo,
-                    missing=st.missing.get(pe.element_id, 0) if st else 0)
+                    missing=st.missing.get(pe.element_id, 0) if st else 0,
+                    minifig=bool(MINIFIG_RE.search(name)))
 
     def set_view(self, mode):
         """Show the pages or the grid of all parts."""
@@ -1656,8 +1976,9 @@ class App:
             if w.winfo_class() in ("TButton", "TEntry"):
                 w.configure(state=state)
 
-    def select_part(self, j):
-        """Pick parts list entry j (from the grid or the missing list): show its pages."""
+    def select_part(self, j, navigate=True):
+        """Pick parts list entry j (from the grid or the missing list): show its pages.
+        navigate=False stays on the page shown (step mode)."""
         if not self.index:
             return
         pe = self.index.plist[j]
@@ -1669,12 +1990,184 @@ class App:
             return
         self._show_preview()
         self._show_index_part(j)
+        if not navigate:
+            self.render()
+            return
         pages = sorted(g for g, r in self.results.items() if any(not h.maybe for h in r.hits)) or sorted(self.results)
         st = self.set_state
         later = [g for g in pages if st and g >= st.progress_page >= 0]
         target = (later or pages or [self._g_of.get((pe.book, pe.page), self.page)])[0]
         self.set_view("pages")
         self.goto(target)
+
+    # ------------------------------------------------- corrections by hand
+    def entry_picture(self, i) -> Image.Image:
+        """A parts-box entry's picture, cut from the page."""
+        e = self.index.steps[i]
+        page = self.books[e.book][1][e.page]
+        x0, y0, x1, y1 = (float(v) for v in e.box)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=pymupdf.Rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2),
+                              alpha=False, colorspace=pymupdf.csRGB)
+        return Image.frombytes("RGB", (pix.w, pix.h), pix.samples)
+
+    def _part_title(self, j) -> str:
+        eid = self.index.plist[j].element_id
+        name = self.name_of(eid)
+        return f"{name if len(name) <= 48 else name[:47] + '…'} ({eid})" if name else f"Part {eid}"
+
+    def _on_right_click(self, ev):
+        """Menu for the parts-box piece under the mouse."""
+        if not self.pages or not self.index or not self.set_state:
+            return
+        z = self.cur_zoom
+        b, local = self.pages[self.page]
+        i = self.index.step_at(b, local, (self.canvas.canvasx(ev.x) - self.ox) / z,
+                               (self.canvas.canvasy(ev.y) - self.oy) / z)
+        if i is None:
+            return
+        menu = self._entry_menu(i)
+        try:
+            menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            menu.grab_release()
+
+    def _entry_menu(self, i) -> tk.Menu:
+        idx, st = self.index, self.set_state
+        parts = idx._entry_parts(i)
+        mine = idx.entry_key(i) in st.corrections
+        if self._piece_menu:
+            self._piece_menu.destroy()
+        menu = self._piece_menu = tk.Menu(self.root, tearoff=False)
+        if len(parts) > 1:
+            menu.add_command(label="Not sure which one this is:", state="disabled")
+            for j, _ in parts:
+                menu.add_command(label=f"It's {self._part_title(j)}", command=lambda j=j: self.correct_entry(i, j))
+        elif parts:
+            menu.add_command(label=self._part_title(parts[0][0]) + (" · set by you" if mine else ""), state="disabled")
+            menu.add_command(label="Show all its pages",
+                             command=lambda: self.select_part(parts[0][0], navigate=False))
+        else:
+            menu.add_command(label="Not in the parts list" + (" · set by you" if mine else ""), state="disabled")
+        menu.add_separator()
+        menu.add_command(label="This is a different part…", command=lambda: CorrectDialog(self, i))
+        if mine:
+            menu.add_command(label="Undo my correction", command=lambda: self.correct_entry(i, None))
+        if st.corrections:
+            menu.add_command(label=f"Undo all corrections in this set ({len(st.corrections)})…",
+                             command=self.clear_corrections)
+        return menu
+
+    def correct_entry(self, i, j):
+        """Set entry i to part j by hand (-1: not in the parts list, None: undo)."""
+        key = self.index.entry_key(i)
+        if j is None:
+            self.set_state.corrections.pop(key, None)
+        else:
+            self.set_state.corrections[key] = self.index.plist[j].element_id if j >= 0 else ""
+        self._corrections_changed()
+
+    def clear_corrections(self):
+        n = len(self.set_state.corrections)
+        if messagebox.askyesno("Undo corrections", f"Undo all {n} correction{'s' if n != 1 else ''} you made in "
+                                                   f"{self.set_state.title}?", parent=self.root):
+            self.set_state.corrections.clear()
+            self._corrections_changed()
+
+    def _corrections_changed(self):
+        self.library.save()
+        self.index.set_corrections(self.set_state.corrections)
+        self._uses = self.index.all_uses()
+        self._build_page_parts()
+        self.parts_grid.refresh()
+        self.parts_grid.relayout()
+        if self.query is not None and self.colour_var.get():
+            self._index_search()          # also redraws the page
+        else:
+            self.render()
+        if self._missing_dialog and self._missing_dialog.top.winfo_exists():
+            self._missing_dialog.fill()
+
+    # ------------------------------------------------------------ step mode
+    def _build_page_parts(self):
+        """page -> parts on it, for step mode: [(entry, parts list index, sure)]."""
+        self._page_parts = {}
+        for j, lst in self._uses.items():
+            for e, sure in lst:
+                g = self._g_of.get((e.book, e.page))
+                if g is not None:
+                    self._page_parts.setdefault(g, []).append((e, j, sure))
+        for lst in self._page_parts.values():
+            lst.sort(key=lambda t: (round(t[0].box[1] / 40), t[0].box[0]))
+
+    def toggle_step_mode(self, on=None):
+        on = (not self.settings.step_mode) if on is None else on
+        self.settings.step_mode = on
+        self.step_var.set(on)
+        self.settings.save()
+        if on:
+            self.step_strip.pack(side="bottom", fill="x", before=self.canvas)
+        else:
+            self.step_strip.pack_forget()
+        if self.view_mode != "pages":
+            self.set_view("pages")
+        self.root.after_idle(self.render)
+
+    def _page_items(self, g):
+        """Parts on page g, one per part (same part twice on a page: counts added)."""
+        st = self.set_state
+        items, seen = [], {}
+        for e, j, sure in getattr(self, "_page_parts", {}).get(g, []):
+            if j in seen and items[seen[j]]["sure"] == sure:
+                items[seen[j]]["count"] += e.count
+                continue
+            seen[j] = len(items)
+            eid = self.index.plist[j].element_id
+            items.append(dict(j=j, count=e.count, sure=sure, name=self.name_of(eid),
+                              missing=st.missing.get(eid, 0) if st else 0))
+        return items        # a "maybe" entry shows up for both look-alikes, marked "maybe"
+
+    def _update_step_strip(self):
+        if not self.index:
+            st = self._index_state
+            self.step_strip.show([], "Reading the manual…" if st and not st.get("finished")
+                                 else "This manual has no parts list the app can read.")
+            return
+        self.step_strip.show(self._page_items(self.page))
+        st = self.set_state
+        self.step_strip.next_btn.config(state="normal" if st and st.missing else "disabled")
+
+    def _draw_missing(self, img: Image.Image, z: float) -> Image.Image:
+        """Red frames around parts marked as missing, on the page shown."""
+        st = self.set_state
+        if not (st and st.missing and self.index):
+            return img
+        hits = [e for e, j, sure in getattr(self, "_page_parts", {}).get(self.page, [])
+                if self.index.plist[j].element_id in st.missing]
+        if not hits:
+            return img
+        over = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        d = ImageDraw.Draw(over)
+        red = (209, 52, 56)
+        for e in hits:
+            x0, y0, x1, y1 = e.box
+            box = (x0 * z - 4, y0 * z - 4, x1 * z + 4, y1 * z + 4)
+            d.rounded_rectangle(box, radius=7, outline=(*red, 255), width=3)
+            label = "missing"
+            tw = d.textlength(label, font=self._hit_font)
+            d.rounded_rectangle((box[0], box[3] - 1, box[0] + tw + 14, box[3] + 21), radius=7, fill=(*red, 255))
+            d.text((box[0] + 7, box[3] + 1), label, font=self._hit_font, fill=(255, 255, 255, 255))
+        return Image.alpha_composite(img.convert("RGBA"), over).convert("RGB")
+
+    def next_missing_step(self):
+        """Go to the next page that needs a piece marked as missing."""
+        st = self.set_state
+        if not (st and st.missing and self.index):
+            return
+        pages = sorted(g for g, lst in getattr(self, "_page_parts", {}).items()
+                       if any(self.index.plist[j].element_id in st.missing for _, j, _ in lst))
+        later = [g for g in pages if g > self.page]
+        if later or pages:
+            self.goto((later or pages)[0])
 
     def _show_index_part(self, j):
         self.query = j
@@ -1728,6 +2221,8 @@ class App:
             self._index_search()
             self.goto(keep) if self.view_mode == "pages" else None
         self._update_part_card()
+        if self.settings.step_mode and self.view_mode == "pages":
+            self.render()
         if self._missing_dialog and self._missing_dialog.top.winfo_exists():
             self._missing_dialog.fill()
 
@@ -1786,6 +2281,7 @@ class App:
         self._save_set_state()
         self.books, self.pages, self.page = [], [], 0
         self.set_state, self.index, self._uses, self._g_of = None, None, {}, {}
+        self.where = None
         self.query = self.template = self.expected = None
         self._parts_pages = None
         self.results.clear()
@@ -1823,6 +2319,8 @@ class App:
         return self._cover_imgs[key]
 
     def _render_empty(self):
+        if self.settings.step_mode:
+            self.step_strip.show([], "Open a manual to see the parts of each page here.")
         c = self.canvas
         c.delete("all")
         self._clear_empty()
@@ -1908,6 +2406,10 @@ class App:
         r = self.results.get(self.page)
         if r:
             img = self._draw_hits(img, r.hits, z)
+            img = self._draw_added(img, z)
+        if self.settings.step_mode:
+            img = self._draw_missing(img, z)
+            self._update_step_strip()
         self._img = ImageTk.PhotoImage(img)
         c = self.canvas
         c.delete("all")
@@ -1930,6 +2432,54 @@ class App:
                                outline=C.ACCENT, width=2, dash=(6, 3))
         # keep the result list in step with the page shown
         self.results_list.select(self.page if self.page in self.result_pages else None)
+
+    # ------------------------------------------------- where it was added
+    def _added_boxes(self):
+        """Estimated spots on the model for the picked part on the page shown,
+        or None while they're still being worked out (in the background)."""
+        w = getattr(self, "where", None)
+        ents = getattr(self, "_query_entries", {}).get(self.page) if self.index else None
+        if not (self.settings.show_added and w and ents and self.query is not None):
+            return []
+        key = self.pages[self.page]
+        if key not in w.cache:
+            if getattr(self, "_added_busy", None) != key:
+                self._added_busy = key
+                threading.Thread(target=w.page, args=key, daemon=True).start()
+                self.root.after(120, lambda: self._poll_added(key))
+            return None
+        found = w.cache[key]
+        return [b for e in ents for b in found.get(id(e), [])]
+
+    def _poll_added(self, key):
+        w = getattr(self, "where", None)
+        if not w or getattr(self, "_added_busy", None) != key:
+            return
+        if key not in w.cache:
+            self.root.after(120, lambda: self._poll_added(key))
+            return
+        self._added_busy = None
+        if self.pages and self.pages[self.page] == key and w.cache[key]:
+            self.render()
+
+    def _draw_added(self, img: Image.Image, z: float) -> Image.Image:
+        boxes = self._added_boxes()
+        if not boxes:
+            return img
+        over = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        d = ImageDraw.Draw(over)
+        col = (*C.HIT, 255)
+        for x0, y0, x1, y1 in boxes:
+            p = 4
+            bx = (x0 * z - p, y0 * z - p, x1 * z + p, y1 * z + p)
+            d.rectangle(bx, fill=(*C.HIT, 30))
+            _dashed_rect(d, bx, col, width=3)
+            label = "added here"
+            tw = d.textlength(label, font=self._small_font)
+            lx, ly = bx[0], bx[3] + 2
+            d.rounded_rectangle((lx, ly, lx + tw + 10, ly + 17), radius=6, fill=col)
+            d.text((lx + 5, ly + 1), label, font=self._small_font, fill=(255, 255, 255, 255))
+        return Image.alpha_composite(img.convert("RGBA"), over).convert("RGB")
 
     def _draw_hits(self, img: Image.Image, hits, z: float) -> Image.Image:
         """Rounded, see-through highlight + count badge for every match."""
@@ -2085,10 +2635,13 @@ class App:
         self.results.clear()
         idx, j = self.index, self.query
         g_of = {bl: g for g, bl in enumerate(self.pages)}
+        self._query_entries = {}
         for e, sure in idx.uses(j):
             g = g_of.get((e.book, e.page))
             if g is None:
                 continue
+            if sure:
+                self._query_entries.setdefault(g, []).append(e)
             x0, y0, x1, y1 = e.box
             hit = finder.Hit(x0, y0, x1 - x0, y1 - y0, 1.0, count=e.count, maybe=not sure)
             self.results.setdefault(g, finder.PageResult(g)).hits.append(hit)
@@ -2100,11 +2653,15 @@ class App:
         if sure == pe.count:
             text = f"All pieces found, on {pages} page{'s' if pages != 1 else ''}."
         elif sure > pe.count:
-            text = "That's more than the parts list says, so some may be look-alikes."
+            text = ("That's more than the parts list says, so some may be look-alikes. "
+                    "Right-click a wrong one to correct it.")
+        elif sure == 0 and MINIFIG_RE.search(self.name_of(pe.element_id)):
+            text = ("This is a minifigure part. Manuals usually show minifigures already built, "
+                    "without a parts box, so it can't be found in the steps.")
         else:
             text = "Some pieces weren't recognised; they may be drawn from another angle."
         if maybe:
-            text += f" {maybe} possible match{'es are' if maybe != 1 else ' is'} marked \"maybe\": check those yourself."
+            text += f" {maybe} possible match{'es are' if maybe != 1 else ' is'} marked \"maybe\": right-click them to say which part it is."
         info = self.part_info(j)
         if info["todo"] is not None:
             text += (f" {info['todo']} still to come from your bookmark." if info["todo"]
@@ -2271,6 +2828,11 @@ def selftest(out_path, pdfs):
         with tempfile.TemporaryDirectory() as tmp:
             idx = manual_index.load_or_build(pdfs, tmp, workers=4)
         report["index"] = {"entries": len(idx.steps), "parts": len(idx.plist), "seconds": round(time.time() - t, 1)}
+        t = time.time()
+        wa = where_added.WhereAdded(list(idx.paths), idx.steps)
+        pages = sorted({(e.book, e.page) for e in idx.steps})[:15]
+        report["where_added"] = {"pages": len(pages), "pieces_placed": sum(len(wa.page(*bp)) for bp in pages),
+                                 "seconds": round(time.time() - t, 1)}
         j = next((k for k, pe in enumerate(idx.plist) if idx.uses(k)), None)
         if j is not None:
             pe = idx.plist[j]

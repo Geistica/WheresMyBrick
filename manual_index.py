@@ -149,6 +149,12 @@ def badge_similarity(a, b) -> float:
     return float((x * y).sum() / d) if d > 0 else 0.0
 
 
+# Cap for the background tolerance. Without it, anti-aliased label text next to
+# the "Nx" made it so large that only a part's dark outline counted as the part,
+# and its colour got lost (42115: 199 -> 218 of 292 parts exact; 9515: 178 -> 183).
+TOL_MAX = 85.0
+
+
 def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray] = None,
                     words=None) -> list[Entry]:
     """Cut out the part drawn above every "Nx" label on a page."""
@@ -175,7 +181,7 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
             continue
         bg = np.median(bgpx, axis=0)
         bg_spread = float(np.percentile(np.abs(bgpx.astype(np.int16) - bg).max(axis=1), 90))
-        tol = max(26.0, bg_spread * 2 + 10)
+        tol = min(max(26.0, bg_spread * 2 + 10), TOL_MAX)
 
         # search window above the label
         wx0, wx1 = int(max(lx0 - 45 * k, 0)), int(min(lx0 + 230 * k, W))
@@ -327,7 +333,8 @@ def similarity(s: Feat, p: Feat) -> dict:
 W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
-CACHE_VERSION = 5
+CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
+CACHE_VERSION = 7
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -
@@ -368,6 +375,79 @@ class Index:
     plist: list                    # parts list entries (have element_id)
     steps: list                    # parts-box entries in the building steps
     cands: list                    # per step entry: [(score, plist index), ...] best first
+    checks: dict = field(default_factory=dict)   # step entry -> look-alike it may really be
+    fixed: dict = field(default_factory=dict)    # step entry -> part set by hand (-1: none of them)
+
+    # -------------------------------------------------- corrections by hand
+    def entry_key(self, i: int) -> str:
+        """Names a step entry by book file, page and label position, so a correction
+        still fits after the index is rebuilt or the books change order."""
+        import os
+        e = self.steps[i]
+        return (f"{os.path.basename(self.paths[e.book]).lower()}:{e.page}:"
+                f"{round(e.label[0])}:{round(e.label[1])}")
+
+    def set_corrections(self, corrections: dict):
+        """corrections: {entry_key: element ID, or "" for "not in the parts list"}."""
+        by_id: dict = {}
+        for j, pe in enumerate(self.plist):
+            by_id.setdefault(pe.element_id, j)
+        self.fixed = {}
+        for i in range(len(self.steps)) if corrections else ():
+            eid = corrections.get(self.entry_key(i))
+            if eid == "":
+                self.fixed[i] = -1
+            elif eid in by_id:
+                self.fixed[i] = by_id[eid]
+        self.compute_checks()
+
+    def step_at(self, book: int, page: int, x: float, y: float, pad: float = 4) -> Optional[int]:
+        """The step entry whose picture or "Nx" label is at a point (PDF points)."""
+        best = None
+        for i, e in enumerate(self.steps):
+            if e.book != book or e.page != page:
+                continue
+            for x0, y0, x1, y1 in (e.box, e.label):
+                if x0 - pad <= x <= x1 + pad and y0 - pad <= y <= y1 + pad:
+                    d = abs(x - (x0 + x1) / 2) / (x1 - x0 + 1) + abs(y - (y0 + y1) / 2) / (y1 - y0 + 1)
+                    if best is None or d < best[0]:
+                        best = (d, i)
+        return best[1] if best else None
+
+    def compute_checks(self, gap: float = None):
+        """Use the parts list quantities to find doubtful matches.
+
+        When part A is found more often than the parts list says and a look-alike B
+        (a close runner-up) less often, the entries between them are marked "check":
+        shown as "maybe" for both. Nothing is moved from A to B: picking for the
+        totals moved pieces to the wrong part more often than not."""
+        gap = CHECK_GAP if gap is None else gap
+        found = {}
+        fixed = getattr(self, "fixed", {})
+        for i, c in enumerate(self.cands):
+            if i in fixed:
+                if fixed[i] >= 0:
+                    found[fixed[i]] = found.get(fixed[i], 0) + self.steps[i].count
+            elif c and (len(c) < 2 or c[0][0] - c[1][0] >= MAYBE_MARGIN):
+                found[c[0][1]] = found.get(c[0][1], 0) + self.steps[i].count
+        surplus = {j: n - self.plist[j].count for j, n in found.items() if n > self.plist[j].count}
+        deficit = {j: pe.count - found.get(j, 0) for j, pe in enumerate(self.plist) if found.get(j, 0) < pe.count}
+        options = []
+        for i, c in enumerate(self.cands):
+            if i in fixed or not c or c[0][1] not in surplus or (len(c) > 1 and c[0][0] - c[1][0] < MAYBE_MARGIN):
+                continue
+            for sc, k in c[1:]:
+                if k in deficit and c[0][0] - sc < gap:
+                    options.append((c[0][0] - sc, i, c[0][1], k))
+                    break
+        self.checks = {}
+        for g, i, a, k in sorted(options):
+            n = self.steps[i].count
+            if surplus.get(a, 0) >= n and deficit.get(k, 0) >= 1:
+                self.checks[i] = k
+                surplus[a] -= n
+                deficit[k] -= n
+        return self.checks
 
     def entry_at(self, book: int, page: int, rect) -> Optional[tuple]:
         """The entry a selection points at: ("plist", j) or ("step", i)."""
@@ -390,34 +470,42 @@ class Index:
     def part_for(self, kind: str, n: int) -> Optional[int]:
         if kind == "plist":
             return n
+        fixed = getattr(self, "fixed", {})
+        if n in fixed:
+            return fixed[n] if fixed[n] >= 0 else None
         c = self.cands[n]
         return c[0][1] if c else None
+
+    def _entry_parts(self, i):
+        """[(parts list index, sure)] that step entry i may show."""
+        fixed = getattr(self, "fixed", {})
+        if i in fixed:
+            return [(fixed[i], True)] if fixed[i] >= 0 else []
+        c = self.cands[i]
+        if not c:
+            return []
+        margin = c[0][0] - c[1][0] if len(c) > 1 else 1.0
+        if margin < MAYBE_MARGIN:
+            return [(c[0][1], False), (c[1][1], False)]
+        alt = getattr(self, "checks", {}).get(i)
+        if alt is not None:
+            return [(c[0][1], False), (alt, False)]
+        return [(c[0][1], True)]
 
     def all_uses(self) -> dict:
         """uses() for every part at once: {parts list index: [(entry, sure), ...]}."""
         out: dict = {}
-        for i, c in enumerate(self.cands):
-            if not c:
-                continue
-            margin = c[0][0] - c[1][0] if len(c) > 1 else 1.0
-            out.setdefault(c[0][1], []).append((self.steps[i], margin >= MAYBE_MARGIN))
-            if len(c) > 1 and margin < MAYBE_MARGIN:
-                out.setdefault(c[1][1], []).append((self.steps[i], False))
+        for i in range(len(self.cands)):
+            for j, sure in self._entry_parts(i):
+                out.setdefault(j, []).append((self.steps[i], sure))
         return out
 
     def uses(self, j: int) -> list[tuple[Entry, bool]]:
         """Step entries showing parts list entry j: (entry, sure). 'Not sure' means
-        another part was a near-tie (shown as 'maybe')."""
-        out = []
-        for i, c in enumerate(self.cands):
-            if not c:
-                continue
-            margin = c[0][0] - c[1][0] if len(c) > 1 else 1.0
-            if c[0][1] == j:
-                out.append((self.steps[i], margin >= MAYBE_MARGIN))
-            elif len(c) > 1 and c[1][1] == j and margin < MAYBE_MARGIN:
-                out.append((self.steps[i], False))
-        return out
+        another part was a near-tie, or the parts list quantities say one of the two
+        is wrong (shown as 'maybe')."""
+        return [(self.steps[i], sure) for i in range(len(self.cands))
+                for k, sure in self._entry_parts(i) if k == j]
 
 
 def _extract_job(args):
@@ -510,7 +598,9 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
                     progress(len(jobs) + int(len(jobs) * (k + 1) / len(chunks)), 2 * len(jobs))
     for e in steps:          # step crops aren't needed after matching
         e.image = e.mask = None
-    return Index(list(paths), plist, steps, cands)
+    idx = Index(list(paths), plist, steps, cands)
+    idx.compute_checks()
+    return idx
 
 
 def load_or_build(paths: list, cache_dir: str, **kw) -> Optional[Index]:
