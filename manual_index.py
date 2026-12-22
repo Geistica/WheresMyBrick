@@ -447,7 +447,7 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
-CACHE_VERSION = 13
+CACHE_VERSION = 14
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -
@@ -519,15 +519,22 @@ class Index:
     cands: list                    # per step entry: [(score, plist index), ...] best first
     checks: dict = field(default_factory=dict)   # step entry -> look-alike it may really be
     fixed: dict = field(default_factory=dict)    # step entry -> part set by hand (-1: none of them)
+    group: list = field(default_factory=list)    # per step entry: number of its group of identical pictures
+    similar: dict = field(default_factory=dict)  # group -> [(difference, group)] of nearly identical pictures
+
+    learned: dict = field(default_factory=dict)  # doubtful step entry -> part, from corrected look-alikes
 
     # -------------------------------------------------- corrections by hand
+    def key_of(self, e: Entry) -> str:
+        """entry_key for a step entry itself."""
+        import os
+        return (f"{os.path.basename(self.paths[e.book]).lower()}:{e.page}:"
+                f"{round(e.label[0])}:{round(e.label[1])}")
+
     def entry_key(self, i: int) -> str:
         """Names a step entry by book file, page and label position, so a correction
         still fits after the index is rebuilt or the books change order."""
-        import os
-        e = self.steps[i]
-        return (f"{os.path.basename(self.paths[e.book]).lower()}:{e.page}:"
-                f"{round(e.label[0])}:{round(e.label[1])}")
+        return self.key_of(self.steps[i])
 
     def set_corrections(self, corrections: dict):
         """corrections: {entry_key: element ID, or "" for "not in the parts list"}."""
@@ -541,7 +548,60 @@ class Index:
                 self.fixed[i] = -1
             elif eid in by_id:
                 self.fixed[i] = by_id[eid]
+        self.learned = {}
         self.compute_checks()
+        if self.fixed:
+            self.learned = self._learn()
+            self.compute_checks()
+
+    def _members(self) -> dict:
+        out: dict = {}
+        for i, g in enumerate(self.group):
+            out.setdefault(g, []).append(i)
+        return out
+
+    def copies(self, i: int) -> list:
+        """The other step entries that show the same piece as entry i and are matched
+        the same way: identical pictures, then nearly identical ones (on the test sets
+        97-100% of those were the same part)."""
+        if not self.group:
+            return []
+        members, now = self._members(), sorted(self._entry_parts(i))
+        near = [self.group[i]] + [g for _, g in sorted(self.similar.get(self.group[i], []))]
+        return [k for g in near for k in members.get(g, []) if k != i and sorted(self._entry_parts(k)) == now]
+
+    def corrected_copies(self, i: int) -> list:
+        """The other entries corrected together with entry i, whichever of them was
+        clicked: follows similar pictures as long as they were set to the same part."""
+        if not self.group or i not in self.fixed:
+            return []
+        members, seen, todo, out = self._members(), {self.group[i]}, [self.group[i]], []
+        while todo:
+            g = todo.pop()
+            same = [k for k in members[g] if self.fixed.get(k) == self.fixed[i]]
+            out += [k for k in same if k != i]
+            if same:
+                new = [h for _, h in self.similar.get(g, []) if h not in seen]
+                seen.update(new)
+                todo += new
+        return out
+
+    def _learn(self) -> dict:
+        """Doubtful entries that look nearly the same as a piece corrected by hand, and
+        may be that part: {entry: part}. The closest corrected picture decides. A group
+        only counts when all of it was corrected to one part."""
+        members, taught = self._members(), {}
+        for g in {self.group[i] for i in self.fixed} if self.group else ():
+            parts = {self.fixed.get(i) for i in members[g]}
+            if len(parts) == 1 and min(parts) >= 0:
+                taught[g] = parts.pop()
+        best: dict = {}
+        for g, j in taught.items():
+            for d, h in self.similar.get(g, []):
+                if h not in taught and (h not in best or d < best[h][0]):
+                    best[h] = (d, j)
+        return {i: j for h, (_, j) in best.items() for i in members[h]
+                if i not in self.fixed and (j, False) in self._entry_parts(i)}
 
     def step_at(self, book: int, page: int, x: float, y: float, pad: float = 4) -> Optional[int]:
         """The step entry whose picture or "Nx" label is at a point (PDF points)."""
@@ -565,7 +625,7 @@ class Index:
         totals moved pieces to the wrong part more often than not."""
         gap = CHECK_GAP if gap is None else gap
         found = {}
-        fixed = getattr(self, "fixed", {})
+        fixed = {**self.learned, **self.fixed}
         for i, c in enumerate(self.cands):
             if i in fixed:
                 if fixed[i] >= 0:
@@ -612,17 +672,19 @@ class Index:
     def part_for(self, kind: str, n: int) -> Optional[int]:
         if kind == "plist":
             return n
-        fixed = getattr(self, "fixed", {})
-        if n in fixed:
-            return fixed[n] if fixed[n] >= 0 else None
+        if n in self.fixed:
+            return self.fixed[n] if self.fixed[n] >= 0 else None
+        if n in self.learned:
+            return self.learned[n]
         c = self.cands[n]
         return c[0][1] if c else None
 
     def _entry_parts(self, i):
         """[(parts list index, sure)] that step entry i may show."""
-        fixed = getattr(self, "fixed", {})
-        if i in fixed:
-            return [(fixed[i], True)] if fixed[i] >= 0 else []
+        if i in self.fixed:
+            return [(self.fixed[i], True)] if self.fixed[i] >= 0 else []
+        if i in self.learned:
+            return [(self.learned[i], True)]
         c = self.cands[i]
         if not c:
             return []
@@ -712,6 +774,7 @@ def _mirror_job(items):
 # only where they differ, and the group's total must fit the parts list: 400 times
 # the same pin can't be the axle the list has 20 of.
 SAME_PICTURE = 8.0            # mean Lab difference; the same part is 2-11, others 16+
+SIMILAR_PICTURE = 16.0        # up to here two groups are remembered as similar
 NEAR = 0.30                   # candidates this close to the best are compared in detail
 W_DUEL = 0.3
 DUEL_AGAINST = -0.1           # a piece whose own picture says this leaves its group
@@ -750,8 +813,9 @@ def _picture_diff(a, b) -> float:
     return best
 
 
-def _group_job(steps) -> list:
-    """Groups of step entries (as indices) that show the same picture."""
+def _group_job(steps) -> tuple:
+    """(groups of step entries (as indices) that show the same picture,
+    [(group, group, difference)] for groups that look nearly the same)."""
     groups, reps, size, mean = [], [], np.zeros((len(steps), 2)), np.zeros((len(steps), 3))
     for i, e in enumerate(steps):
         t = _tight(e, sigma=0.6)
@@ -765,7 +829,16 @@ def _group_job(steps) -> list:
             size[k], mean[k] = sz, mn
             reps.append(t)
             groups.append([i])
-    return groups
+    links = []
+    for a in range(len(reps)):
+        rest = slice(a + 1, len(reps))
+        near = np.nonzero((np.abs(size[rest] - size[a]).max(1) <= 2)
+                          & (np.abs(mean[rest] - mean[a]).max(1) < SIMILAR_PICTURE))[0] + a + 1
+        for b in near:
+            d = _picture_diff(reps[a], reps[b])
+            if d < SIMILAR_PICTURE:
+                links.append((a, int(b), d))
+    return groups, links
 
 
 def _place(step: np.ndarray, part: Entry, scale: float) -> tuple:
@@ -838,8 +911,10 @@ def _rank(members, ranked, duels) -> list:
     return [(score[a], a)] + sorted(rest, reverse=True)
 
 
-def resolve_lookalikes(steps, plist, cands, groups, duels) -> list:
-    """New candidates per step entry, from its group, the duels and the quantities."""
+def resolve_lookalikes(steps, plist, cands, groups, duels) -> tuple:
+    """(new candidates per step entry, from its group, the duels and the quantities;
+    the entries that turned out not to belong to their group)."""
+    left: set = set()
     ranked = []                       # (members, [(score, part)] best first)
     for g in groups:
         r = _group_scores(g, cands)
@@ -852,6 +927,7 @@ def resolve_lookalikes(steps, plist, cands, groups, duels) -> list:
         odd = [i for i in g if len(g) > 1 and any(_duel(duels[i], r2[0][1], b) < DUEL_AGAINST
                                                   for b in near if b != r2[0][1])]
         ranked += [([i], _rank([i], cands[i], duels)) for i in odd if cands[i]]
+        left.update(odd)
         if len(odd) < len(g):
             ranked.append(([i for i in g if i not in odd], r2))
     # quantities: a doubtful group can only be a part with enough pieces left
@@ -887,7 +963,7 @@ def resolve_lookalikes(steps, plist, cands, groups, duels) -> list:
                 out[i] = c[:3]
             else:
                 out[i] = r[:3]
-    return out
+    return out, left
 
 
 def cache_path(paths: list, cache_dir: str) -> str:
@@ -938,6 +1014,7 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
                 progress(k + 1, 2 * len(jobs))
     plist, steps = _split_entries(entries)
     cands: list = []
+    group, similar = list(range(len(steps))), {}
     if plist and steps:
         chunks = [steps[i:i + 12] for i in range(0, len(steps), 12)]
         with ProcessPoolExecutor(workers, initializer=_init_pairs, initargs=(plist,)) as ex:
@@ -958,7 +1035,7 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
             for f in [ex.submit(_mirror_job, items[i:i + 24]) for i in range(0, len(items), 24)]:
                 cands += f.result()
             if scale is not None:
-                groups = ex.submit(_group_job, steps).result()
+                groups, links = ex.submit(_group_job, steps).result()
                 near = [[] for _ in steps]
                 for g in groups:
                     shared = _near(_group_scores(g, cands))
@@ -967,13 +1044,21 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
                 items, duels = list(zip(steps, near)), []
                 for f in [ex.submit(_duel_job, (plist, scale, items[i:i + 100])) for i in range(0, len(items), 100)]:
                     duels += f.result()
-                cands = resolve_lookalikes(steps, plist, cands, groups, duels)
+                cands, left = resolve_lookalikes(steps, plist, cands, groups, duels)
+                for n, g in enumerate(groups):
+                    for i in g:
+                        group[i] = n
+                for n, i in enumerate(sorted(left), len(groups)):
+                    group[i] = n                # shown to be a different part: on its own
+                for a, b, d in links:
+                    similar.setdefault(a, []).append((d, b))
+                    similar.setdefault(b, []).append((d, a))
             cands = [c[:3] for c in cands]
             if progress:
                 progress(2 * len(jobs), 2 * len(jobs))
     for e in steps:          # step crops aren't needed after matching
         e.image = e.mask = None
-    idx = Index(list(paths), plist, steps, cands)
+    idx = Index(list(paths), plist, steps, cands, group=group, similar=similar)
     idx.compute_checks()
     return idx
 

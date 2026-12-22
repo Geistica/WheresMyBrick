@@ -639,6 +639,7 @@ class CorrectDialog:
         ttk.Label(txt, style="Muted.TLabel", wraplength=440, justify="left",
                   text="Click the right part. The likeliest ones come first, then parts of a similar "
                        "colour. The app remembers your choice for this set.").pack(anchor="w", pady=(2, 0))
+        self._copies_row(f)
         bar = ttk.Frame(f)
         bar.pack(fill="x", pady=(14, 8))
         self.var = tk.StringVar()
@@ -676,6 +677,30 @@ class CorrectDialog:
         top.geometry(f"+{max(x, 0)}+{max(r.winfo_rooty() + 60, 0)}")
         ent.focus_set()
         top.grab_set()
+
+    def _copies_row(self, parent):
+        """The other places with the same picture: how many, a few to look at, on/off."""
+        app = self.app
+        self.copies = app.index.copies(self.i)
+        self.all_var = tk.BooleanVar(value=True)
+        self._copy_imgs = []
+        if not self.copies:
+            return
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(12, 0))
+        n = len(self.copies)
+        ttk.Checkbutton(row, variable=self.all_var, style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton",
+                        text="Also fix the other place with this picture" if n == 1 else
+                             f"Also fix the {n} other places with this picture").pack(side="left")
+        # the least similar ones are last: show those, they'd be the wrong ones
+        for k in self.copies[-5:]:
+            im = app.entry_picture(k)
+            s = min(56 / im.width, 36 / im.height, 1.5)
+            self._copy_imgs.append(ImageTk.PhotoImage(im.resize((max(1, int(im.width * s)), max(1, int(im.height * s))),
+                                                                Image.LANCZOS)))
+            tk.Label(row, image=self._copy_imgs[-1], bg=app.bg, bd=0).pack(side="left", padx=(12, 0))
+        if n > 5:
+            ttk.Label(row, text="…", style="Muted.TLabel").pack(side="left", padx=(8, 0))
 
     @staticmethod
     def _colour(rgb):
@@ -753,7 +778,7 @@ class CorrectDialog:
 
     def choose(self, j):
         self.top.destroy()
-        self.app.correct_entry(self.i, j)
+        self.app.correct_entry(self.i, j, self.copies if self.all_var.get() else ())
 
 
 class MissingDialog:
@@ -1363,6 +1388,9 @@ class App:
         self.catalog = part_names.Catalog(cfg.CATALOG_DIR)
         self._uses: dict = {}             # parts list index -> [(entry, sure)]
         self._piece_menu = None
+        self._marking = None              # page on which the next drag marks a spot on the model
+        self._mark_hint = None
+        self._query_entries: dict = {}    # page -> parts-box entries of the selected part
         self._g_of: dict = {}             # (book, local page) -> global page
         self.view_mode = "pages"          # pages | parts
         self._empty_widgets = []
@@ -1654,6 +1682,8 @@ class App:
         hs.pack(side="bottom", fill="x")
         self.canvas.pack(fill="both", expand=True)
 
+        self._canvas_cursor = self.canvas.cget("cursor")
+        self._marking = self._mark_hint = None
         self.canvas.bind("<ButtonPress-1>", self._drag_start)
         self.canvas.bind("<B1-Motion>", self._drag_move)
         self.canvas.bind("<ButtonRelease-1>", self._drag_end)
@@ -1926,7 +1956,8 @@ class App:
         bind("<Control-w> <Control-W>", self.close_manual)
         bind("<Control-comma>", self.ask_settings)
         bind("<F11>", self.toggle_fullscreen)
-        bind("<Escape>", lambda: self._fullscreen and self.toggle_fullscreen(), in_entry=False)
+        bind("<Escape>", lambda: self._end_mark() if self._marking is not None
+             else self._fullscreen and self.toggle_fullscreen(), in_entry=False)
         bind("<Control-plus> <Control-equal> <Control-KP_Add>", lambda: self.set_zoom(1.25))
         bind("<Control-minus> <Control-KP_Subtract>", lambda: self.set_zoom(0.8))
         bind("<Control-0> <Control-KP_0>", lambda: self.set_zoom(None))
@@ -2070,11 +2101,10 @@ class App:
             return
         z = self.cur_zoom
         b, local = self.pages[self.page]
-        i = self.index.step_at(b, local, (self.canvas.canvasx(ev.x) - self.ox) / z,
-                               (self.canvas.canvasy(ev.y) - self.oy) / z)
-        if i is None:
-            return
-        menu = self._entry_menu(i)
+        x, y = (self.canvas.canvasx(ev.x) - self.ox) / z, (self.canvas.canvasy(ev.y) - self.oy) / z
+        self._end_mark()
+        i = self.index.step_at(b, local, x, y)
+        menu = self._entry_menu(i) if i is not None else self._model_menu(x, y)
         try:
             menu.tk_popup(ev.x_root, ev.y_root)
         finally:
@@ -2084,36 +2114,125 @@ class App:
         idx, st = self.index, self.set_state
         parts = idx._entry_parts(i)
         mine = idx.entry_key(i) in st.corrections
-        if self._piece_menu:
-            self._piece_menu.destroy()
-        menu = self._piece_menu = tk.Menu(self.root, tearoff=False)
+        copies = idx.copies(i)
+        places = lambda n: f" ({n} places)" if n > 1 else ""
+        note = " · set by you" if mine else " · learned from your correction" if i in idx.learned else ""
+        menu = self._new_menu()
         if len(parts) > 1:
             menu.add_command(label="Not sure which one this is:", state="disabled")
             for j, _ in parts:
-                menu.add_command(label=f"It's {self._part_title(j)}", command=lambda j=j: self.correct_entry(i, j))
+                menu.add_command(label=f"It's {self._part_title(j)}{places(1 + len(copies))}",
+                                 command=lambda j=j: self.correct_entry(i, j, copies))
         elif parts:
-            menu.add_command(label=self._part_title(parts[0][0]) + (" · set by you" if mine else ""), state="disabled")
+            menu.add_command(label=self._part_title(parts[0][0]) + note, state="disabled")
             menu.add_command(label="Show all its pages",
                              command=lambda: self.select_part(parts[0][0], navigate=False))
         else:
-            menu.add_command(label="Not in the parts list" + (" · set by you" if mine else ""), state="disabled")
+            menu.add_command(label="Not in the parts list" + note, state="disabled")
         menu.add_separator()
         menu.add_command(label="This is a different part…", command=lambda: CorrectDialog(self, i))
         if mine:
-            menu.add_command(label="Undo my correction", command=lambda: self.correct_entry(i, None))
+            same = idx.corrected_copies(i)
+            menu.add_command(label="Undo my correction" + places(1 + len(same)),
+                             command=lambda: self.correct_entry(i, None, same))
         if st.corrections:
             menu.add_command(label=f"Undo all corrections in this set ({len(st.corrections)})…",
                              command=self.clear_corrections)
         return menu
 
-    def correct_entry(self, i, j):
-        """Set entry i to part j by hand (-1: not in the parts list, None: undo)."""
-        key = self.index.entry_key(i)
-        if j is None:
-            self.set_state.corrections.pop(key, None)
-        else:
-            self.set_state.corrections[key] = self.index.plist[j].element_id if j >= 0 else ""
+    # --------------------------------------------- marks on the model by hand
+    def _new_menu(self) -> tk.Menu:
+        if self._piece_menu:
+            self._piece_menu.destroy()
+        self._piece_menu = tk.Menu(self.root, tearoff=False)
+        return self._piece_menu
+
+    def _model_menu(self, x, y) -> tk.Menu:
+        """Menu for a point on the page outside the parts boxes (PDF points): where
+        the selected piece went."""
+        menu = self._new_menu()
+        ents = self._query_entries.get(self.page, []) if self.query is not None else []
+        if not ents:
+            menu.add_command(state="disabled", label="Select a piece first, then mark where it was added"
+                             if self.query is None else "The selected piece isn't in a parts box on this page")
+            return menu
+        menu.add_command(label=self._part_title(self.query), state="disabled")
+        inside = [s for s in self._spots() if s[0][0] - 3 <= x <= s[0][2] + 3 and s[0][1] - 3 <= y <= s[0][3] + 3]
+        if inside:
+            box, e, mine = min(inside, key=lambda s: (s[0][2] - s[0][0]) * (s[0][3] - s[0][1]))
+            if mine:
+                menu.add_command(label="Remove my mark", command=lambda: self._change_mark(e, drop=box))
+            else:
+                menu.add_command(label="This spot is right", command=lambda: self._change_mark(e, here=box))
+                menu.add_command(label="This spot is wrong", command=lambda: self._change_mark(e, wrong=box))
+        menu.add_command(label="It was added here: draw a box…", command=self.start_mark)
+        if any(self.index.key_of(e) in self.set_state.marks for e in ents):
+            menu.add_separator()
+            menu.add_command(label="Undo my marks for this piece on this page", command=self.clear_marks)
+        return menu
+
+    def start_mark(self):
+        """The next box drawn on this page marks where the selected piece went."""
+        self._marking = self.page
+        self.canvas.config(cursor="pencil")
+        self._mark_hint = tk.Label(self.canvas, bg=C.ACCENT, fg="black" if C.DARK else "white", padx=14, pady=6,
+                                   font=self.fonts["semibold"],
+                                   text="Drag a box around the spot where the piece was added · Esc to cancel")
+        self._mark_hint.place(relx=0.5, y=10, anchor="n")
+
+    def _end_mark(self):
+        self._marking = None
+        if self._mark_hint is not None:
+            self._mark_hint.destroy()
+            self._mark_hint = None
+            self.canvas.config(cursor=self._canvas_cursor)
+
+    def _entry_for_spot(self, box):
+        """The selected piece's parts box a spot belongs to, when several steps on the
+        page use it: a step's model is drawn right of and below its parts box."""
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+        def dist(e):
+            behind = (cx < e.box[0] - 20) + (cy < e.box[1] - 20)
+            return behind, np.hypot(cx - e.box[0], cy - e.box[3])
+        return min(self._query_entries[self.page], key=dist)
+
+    def _change_mark(self, e, here=None, wrong=None, drop=None):
+        key = self.index.key_of(e)
+        m = self.set_state.marks.setdefault(key, {"here": [], "wrong": []})
+        if here is not None:
+            m["here"].append([round(float(v), 1) for v in here])
+        if wrong is not None:
+            m["wrong"].append([round(float(v), 1) for v in wrong])
+        if drop is not None:
+            m["here"] = [b for b in m["here"] if list(b) != list(drop)]
+        if not m["here"] and not m["wrong"]:
+            del self.set_state.marks[key]
+        self.library.save()
+        self.render()
+
+    def clear_marks(self):
+        for e in self._query_entries.get(self.page, []):
+            self.set_state.marks.pop(self.index.key_of(e), None)
+        self.library.save()
+        self.render()
+
+    def correct_entry(self, i, j, copies=()):
+        """Set entry i and its copies to part j by hand (-1: not in the parts list,
+        None: undo)."""
+        for k in (i, *copies):
+            key = self.index.entry_key(k)
+            if j is None:
+                self.set_state.corrections.pop(key, None)
+            else:
+                self.set_state.corrections[key] = self.index.plist[j].element_id if j >= 0 else ""
+        before = set(self.index.learned)
         self._corrections_changed()
+        n, new = 1 + len(copies), len(set(self.index.learned) - before)
+        msg = f"{'Undone' if j is None else 'Corrected'} in {n} place{'s' if n != 1 else ''}."
+        if new:
+            msg += f" {new} doubtful similar one{'s' if new != 1 else ''} settled too."
+        self._set_index_msg(msg)
 
     def clear_corrections(self):
         n = len(self.set_state.corrections)
@@ -2441,6 +2560,8 @@ class App:
             self._render_empty()
             return
         self._clear_empty()
+        if self._marking is not None and self._marking != self.page:
+            self._end_mark()
         page = self.page_obj(self.page)
         margin = 24
         if self.zoom is None:
@@ -2483,13 +2604,39 @@ class App:
         self.results_list.select(self.page if self.page in self.result_pages else None)
 
     # ------------------------------------------------- where it was added
-    def _added_boxes(self):
-        """Estimated spots on the model for the picked part on the page shown,
-        or None while they're still being worked out (in the background)."""
-        w = getattr(self, "where", None)
-        ents = getattr(self, "_query_entries", {}).get(self.page) if self.index else None
-        if not (self.settings.show_added and w and ents and self.query is not None):
+    def _added_boxes(self) -> list:
+        return [box for box, _, _ in self._spots()]
+
+    def _spots(self) -> list:
+        """Where the picked part went on the model, on the page shown:
+        [(box in PDF points, parts-box entry, marked by hand)].
+
+        Own marks replace the estimate piece by piece: with 2 pieces and 1 mark, the
+        estimate farthest from the mark stays."""
+        if not self.index or self.query is None:
             return []
+        est, out = self._estimates() or {}, []
+        marks = self.set_state.marks if self.set_state else {}
+        centre = lambda b: np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2])
+        for e in self._query_entries.get(self.page, []):
+            m = marks.get(self.index.key_of(e), {})
+            here, boxes = m.get("here", []), est.get(id(e), [])
+            boxes = [b for b in boxes if not any(np.abs(np.subtract(b, w)).max() < 1 for w in m.get("wrong", []))]
+            if here:
+                away = lambda b: min(np.linalg.norm(centre(b) - centre(h)) for h in here)
+                apart = [b for b in boxes if not any(b[0] < h[2] and h[0] < b[2] and b[1] < h[3] and h[1] < b[3]
+                                                     for h in here)]
+                boxes = sorted(apart, key=away, reverse=True)[:max(0, e.count - len(here))]
+            out += [(tuple(b), e, True) for b in here] + [(tuple(b), e, False) for b in boxes]
+        return out
+
+    def _estimates(self):
+        """{id(entry): [boxes]} for the page shown, or None while it's still being
+        worked out (in the background)."""
+        w = getattr(self, "where", None)
+        ents = self._query_entries.get(self.page)
+        if not (self.settings.show_added and w and ents):
+            return {}
         key = self.pages[self.page]
         if key not in w.cache:
             if getattr(self, "_added_busy", None) != key:
@@ -2497,8 +2644,7 @@ class App:
                 threading.Thread(target=w.page, args=key, daemon=True).start()
                 self.root.after(120, lambda: self._poll_added(key))
             return None
-        found = w.cache[key]
-        return [b for e in ents for b in found.get(id(e), [])]
+        return w.cache[key]
 
     def _poll_added(self, key):
         w = getattr(self, "where", None)
@@ -2512,18 +2658,21 @@ class App:
             self.render()
 
     def _draw_added(self, img: Image.Image, z: float) -> Image.Image:
-        boxes = self._added_boxes()
-        if not boxes:
+        spots = self._spots()
+        if not spots:
             return img
         over = Image.new("RGBA", img.size, (0, 0, 0, 0))
         d = ImageDraw.Draw(over)
         col = (*C.HIT, 255)
-        for x0, y0, x1, y1 in boxes:
+        for (x0, y0, x1, y1), _, mine in spots:
             p = 4
             bx = (x0 * z - p, y0 * z - p, x1 * z + p, y1 * z + p)
             d.rectangle(bx, fill=(*C.HIT, 30))
-            _dashed_rect(d, bx, col, width=3)
-            label = "added here"
+            if mine:
+                d.rectangle(bx, outline=col, width=3)
+            else:
+                _dashed_rect(d, bx, col, width=3)
+            label = "added here (your mark)" if mine else "added here"
             tw = d.textlength(label, font=self._small_font)
             lx, ly = bx[0], bx[3] + 2
             d.rounded_rectangle((lx, ly, lx + tw + 10, ly + 17), radius=6, fill=col)
@@ -2574,6 +2723,10 @@ class App:
         ox, oy = self.ox, self.oy
         rect = (max(min(x0, x1) - ox, 0) / z, max(min(y0, y1) - oy, 0) / z,
                 min(max(x0, x1) - ox, pr.width * z) / z, min(max(y0, y1) - oy, pr.height * z) / z)
+        if self._marking == self.page:
+            self._end_mark()
+            self._change_mark(self._entry_for_spot(rect), here=rect)
+            return
         try:
             b, local = self.pages[self.page]
             path, doc = self.books[b]

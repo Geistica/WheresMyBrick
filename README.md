@@ -125,6 +125,14 @@ Right-click a piece in a step's parts box:
   Choose **Not in the parts list** if none fits.
 - **Undo my correction** goes back to the automatic match.
 
+A correction also fixes the other places with the same picture. The menu and
+the list show how many there are, and the list shows a few of them. Switch
+off **Also fix the other places** there to change only this one. Undo takes
+them back together.
+
+The app also learns from it within the set: a "maybe" that looks nearly the
+same as a piece you corrected is settled too. Corrections stay on your PC.
+
 Counts, pages, step parts and the missing list follow at once. The other
 matches are checked against the parts list quantities again, so some of them
 may turn into "maybe" or stop being one. Corrections are remembered per set,
@@ -147,6 +155,17 @@ Tested on eight sets: depending on the set, 12 to 25% of the parts-box pieces
 get a box, and in a check by eye (96 pieces) about 5 in 6 were in the right
 place. Turn it off in Settings
 ("Show where a piece was added on the model").
+
+You can also mark the spot yourself. Pick a piece, go to a page that uses it
+and right-click the model:
+
+- **It was added here: draw a box…** marks the spot with the next box you
+  drag. Your marks have a solid outline.
+- **This spot is right** or **This spot is wrong** on an estimated box keeps
+  it as your mark or removes it.
+- **Remove my mark** and **Undo my marks** go back.
+
+Marks are remembered per set, like corrections, and stay on your PC.
 
 ## Building: step parts, bookmark and missing pieces
 

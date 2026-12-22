@@ -66,6 +66,9 @@ class SetState:
     progress_page: int = -1               # "I'm building here" bookmark (-1 = none)
     missing: dict = field(default_factory=dict)   # element ID -> pieces missing
     corrections: dict = field(default_factory=dict)  # parts-box entry -> right element ID ("" = none)
+    # where a parts-box entry's pieces went on the model, by hand (boxes in PDF points):
+    # entry -> {"here": marked boxes, "wrong": estimated boxes that are wrong}
+    marks: dict = field(default_factory=dict)
 
     @property
     def cover_file(self) -> str:
@@ -88,6 +91,8 @@ class Library:
                 s = SetState(**{k: v for k, v in d.items() if k in names})
                 s.missing = {str(k): int(v) for k, v in s.missing.items() if int(v) > 0}
                 s.corrections = {str(k): str(v) for k, v in s.corrections.items()}
+                s.marks = {str(k): {w: [[float(c) for c in b] for b in v.get(w, []) if len(b) == 4]
+                                    for w in ("here", "wrong")} for k, v in s.marks.items()}
                 self.sets[s.key] = s
         except (OSError, ValueError, TypeError):
             pass
