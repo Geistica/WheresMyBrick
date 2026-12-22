@@ -193,6 +193,40 @@ def _element_id(words, label) -> Optional[str]:
     return min(under)[1] if under else None
 
 
+def _bag_previews(img: np.ndarray, words, labels, k: float) -> set:
+    """Label numbers inside an "open bag 3 now" box. It shows the bag's biggest pieces
+    next to a photo of the bag; the steps list them again, so they aren't counted here.
+
+    The bag's number is large, printed on the photo (step numbers have a plain
+    background) and in the same box as the labels."""
+    if not labels:
+        return set()
+    H, W = img.shape[:2]
+    usual = float(np.median([w[3] - w[1] for _, w in labels]))
+    bags = []
+    for w in words:
+        if not re.fullmatch(r"\d{1,2}", w[4]) or w[3] - w[1] < 3 * usual:
+            continue
+        h = w[3] - w[1]
+        x0, x1 = int(max((w[0] - 0.4 * h) * k, 0)), int(min((w[2] + 0.4 * h) * k, W))
+        y0, y1 = int(max((w[1] - 0.1 * h) * k, 0)), int(min((w[3] + 0.1 * h) * k, H))
+        patch = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        sides = np.ones(patch.shape, bool)
+        sides[:, int((w[0] - 1) * k) - x0:int((w[2] + 1) * k) - x0] = False
+        if sides.sum() > 50 and patch[sides].std() > 12:
+            bags.append(((w[0] + w[2]) / 2 * k, (w[1] + w[3]) / 2 * k))
+    out = set()
+    for idx, w in labels if bags else ():
+        # the box: everything connected in the label's background colour
+        x, y = int(max((w[0] - 2) * k, 0)), int(min((w[1] + w[3]) / 2 * k, H - 1))
+        mask = np.zeros((H + 2, W + 2), np.uint8)
+        _, _, _, (bx, by, bw, bh) = cv2.floodFill(img.copy(), mask, (x, y), 0, (8,) * 3, (8,) * 3,
+                                                  4 | cv2.FLOODFILL_FIXED_RANGE | cv2.FLOODFILL_MASK_ONLY)
+        if bw * bh < 0.7 * W * H and any(bx < cx < bx + bw and by < cy < by + bh for cx, cy in bags):
+            out.add(idx)
+    return out
+
+
 def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray] = None,
                     words=None) -> list[Entry]:
     """Cut out the part drawn above every "Nx" label on a page."""
@@ -317,8 +351,11 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
         if len(new) > len(again) - len(lost) and all(idx in new for idx in again if idx in got):
             got.update(new)
 
+    previews = _bag_previews(img, words, labels, k)
     out = []
     for idx, (key, (w, box, crop, mask)) in got.items():
+        if idx in previews:
+            continue
         eid = _element_id(words, w)
         out.append(Entry(book, page.number, int(COUNT_RE.match(w[4]).group(1)),
                          box, tuple(w[:4]), crop, mask, eid))
@@ -410,7 +447,7 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
-CACHE_VERSION = 12
+CACHE_VERSION = 13
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -

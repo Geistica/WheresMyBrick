@@ -185,7 +185,9 @@ two-book set). It then matches each one to the parts list picture it looks
 most like, by outline, shading and colour.
 
 Pieces that touch their neighbour in the parts box are cut apart. The big "2x"
-on a sub-build means "build this twice", so it isn't counted as a piece.
+on a sub-build means "build this twice", so it isn't counted as a piece. Some
+manuals show a bag's biggest pieces next to a photo of the bag when it's time
+to open it. The steps list those pieces again, so the preview isn't counted.
 
 Technic axles of different lengths look the same, so the app also reads the
 length number in the circle next to them (as text in newer manuals, as a
@@ -213,12 +215,12 @@ quantity). The settings were only tuned on the first two:
 | Set | Different pieces | Exact |
 |---|---|---|
 | 9515 (Star Wars, 2012) | 234 | 82% |
-| 42115 (Technic, 2020) | 294 | 82% |
+| 42115 (Technic, 2020) | 294 | 85% |
 | 41395 (Friends, 2020) | 284 | 92% |
 | 76139 (Batman, 2019) | 496 | 92% |
 | 60215 (City, 2019) | 208 | 88% |
 | 21034 (Architecture, 2017) | 98 | 85% |
-| 7965 (Star Wars, 2011) | 249 | 84% |
+| 7965 (Star Wars, 2011) | 249 | 86% |
 | 10497 (Icons, 2022) | 287 | 83% |
 
 `evaluate.py` measures this again: put each set's PDFs in a folder of its own
@@ -258,6 +260,8 @@ Click the gear button at the top right.
 - **Delete cache:** removes the saved manual readings (shows how much space
   they take). Safe: a manual is just read again the next time it's opened.
   Your PDFs are not touched.
+- **Tell me when a new version is out:** asks GitHub once a day and shows a
+  button at the top when there is one. Nothing is installed by itself.
 - **Reset to defaults.**
 
 The app also remembers its window size and the picture search options.

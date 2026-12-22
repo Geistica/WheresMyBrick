@@ -20,8 +20,10 @@ import queue
 import re
 import sys
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
+import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
 import cv2
@@ -35,6 +37,7 @@ import lego_download
 import library
 import manual_index
 import part_names
+import update_check
 import where_added
 import settings as cfg
 
@@ -1163,7 +1166,13 @@ class SettingsDialog:
         ttk.Label(card, text=f"{cfg.APP_NAME}  version {cfg.VERSION}").pack(anchor="w")
         self.link = ttk.Label(card, text=cfg.REPO_URL, foreground=C.ACCENT, cursor="hand2")
         self.link.pack(anchor="w", pady=(2, 0))
-        self.link.bind("<Button-1>", lambda e: __import__("webbrowser").open(cfg.REPO_URL))
+        self.link.bind("<Button-1>", lambda e: webbrowser.open(cfg.REPO_URL))
+        self.updates_var = tk.BooleanVar(value=st.check_updates)
+        ttk.Checkbutton(card, text="Tell me when a new version is out", variable=self.updates_var,
+                        style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton",
+                        command=self._set_updates).pack(anchor="w", pady=(6, 0))
+        ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
+                  text="Asks GitHub once a day. Nothing is installed by itself.").pack(anchor="w", pady=(2, 0))
         ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
                   text="Keyboard: Ctrl+O open · Ctrl+D download · Ctrl+P all parts · Ctrl+F parts list "
                        "(search in All parts) · Ctrl+T step parts · Ctrl+B bookmark · Ctrl+M missing pieces · Ctrl+W close · "
@@ -1241,6 +1250,12 @@ class SettingsDialog:
             self.app.root.after(400, self.app._poll_catalog)
         self.app._names_ready()
 
+    def _set_updates(self):
+        self.app.settings.check_updates = bool(self.updates_var.get())
+        self._changed()
+        self.app._show_update()
+        self.app.check_for_updates()
+
     def _set_added(self):
         self.app.settings.show_added = bool(self.added_var.get())
         self._changed()
@@ -1287,6 +1302,8 @@ class SettingsDialog:
         self.reopen_var.set(new.reopen_last)
         self.names_var.set(new.part_names)
         self.added_var.set(new.show_added)
+        self.updates_var.set(new.check_updates)
+        self.app._show_update()
         self.workers_var.set(self._worker_values[0])
         self.app.colour_var.set(new.same_colour)
         self.app.thr_var.set(new.strictness)
@@ -1369,6 +1386,7 @@ class App:
         if self.settings.part_names:
             self.catalog.load_in_background()
             self.root.after(400, self._poll_catalog)
+        self.check_for_updates()
         if not paths and self.settings.reopen_last:
             paths = [p for p in self.settings.last_files if os.path.exists(p)] or None
         if paths:
@@ -1472,6 +1490,9 @@ class App:
         ttk.Button(hb, text=self._ic("download", "Download set…"), command=self.ask_download).pack(side="right", padx=(8, 0))
         ttk.Button(hb, text=self._ic("open", "Open manual…"), style="Accent.TButton",
                    command=self.ask_open).pack(side="right")
+
+        self.update_btn = ttk.Button(hb, command=self.open_download_page)
+        self._show_update()
 
         # ---- status bar
         sbar = tk.Frame(self.root, bg=self.bg)
@@ -1924,6 +1945,34 @@ class App:
         self.root.attributes("-fullscreen", self._fullscreen)
 
     # ----------------------------------------------------------- part names
+    # ------------------------------------------------------------- updates
+    def check_for_updates(self):
+        """Once a day, in the background. Failing (offline) is silent."""
+        if self.settings.check_updates and update_check.due(self.settings.last_update_check):
+            self._update = update_check.Check()
+            self.root.after(500, self._poll_update)
+
+    def _poll_update(self):
+        if not self._update.done:
+            self.root.after(500, self._poll_update)
+            return
+        if self._update.latest:
+            self.settings.latest_version = self._update.latest
+            self.settings.last_update_check = time.time()
+            self.settings.save()
+            self._show_update()
+
+    def _show_update(self):
+        """The "new version" button in the header, only when there is one."""
+        if self.settings.check_updates and update_check.is_newer(self.settings.latest_version):
+            self.update_btn.config(text=f"Version {self.settings.latest_version} is out")
+            self.update_btn.pack(side="right", padx=(0, 8))
+        else:
+            self.update_btn.pack_forget()
+
+    def open_download_page(self):
+        webbrowser.open(update_check.DOWNLOAD_PAGE)
+
     def _poll_catalog(self):
         if self.catalog.loading:
             self.root.after(400, self._poll_catalog)
