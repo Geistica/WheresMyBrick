@@ -322,11 +322,11 @@ class WhereAdded:
         for k, e in enumerate(ents):
             expected, spots = cands[k]
             mine = [(box, size) for box, size in spots if owner[box][0] == k
-                    and size <= expected * max(1, e.count) * 2.5]
-            if not mine or len(spots) > max(2, 2 * e.count):    # that colour is all over: unsure
+                    and size <= expected * max(1, e.count // e.times) * 2.5]
+            if not mine or len(spots) > max(2, 2 * (e.count // e.times)):    # that colour is all over: unsure
                 continue
             mine.sort(key=lambda bs: -bs[1])
-            out[id(e)] = [box for box, _ in mine[:max(1, e.count)]]
+            out[id(e)] = [box for box, _ in mine[:max(1, e.count // e.times)]]
         return out
 
     def _entries_of_step(self, book, i, n, nums):

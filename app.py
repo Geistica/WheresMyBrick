@@ -268,13 +268,30 @@ class PartsGrid(tk.Frame):
         ttk.Label(bar, text="element ID, name or colour", style="Muted.TLabel").pack(side="left", padx=8)
         self.missing_btn = ttk.Button(bar, text="Missing pieces…", command=app.ask_missing)
         self.missing_btn.pack(side="right")
+        self.count_btn = ttk.Button(bar, text="Count pieces", command=self.toggle_counting)
+        self.count_btn.pack(side="right", padx=(0, 8))
         self.filter_var = tk.StringVar(value=self.FILTERS[0])
         ttk.Combobox(bar, textvariable=self.filter_var, values=self.FILTERS, state="readonly",
                      width=28).pack(side="right", padx=8)
         self.filter_var.trace_add("write", lambda *_: self.relayout())
         self.count_label = ttk.Label(bar, text="", style="Muted.TLabel")
         self.count_label.pack(side="right", padx=8)
-        tk.Frame(self, bg=C.BORDER, height=1).pack(side="top", fill="x")
+        # counting off the pieces you have, e.g. while sorting a used set
+        self.counting = False
+        cb = self.count_bar = ttk.Frame(self, padding=(12, 0, 12, 8))
+        self.have_label = ttk.Label(cb, text="", style="Section.TLabel")
+        self.have_label.pack(side="left")
+        ttk.Label(cb, text="Click: one more · right-click: one less · Shift+click: all of them",
+                  style="Muted.TLabel").pack(side="left", padx=12)
+        self.rest_btn = ttk.Button(cb, text="Rest is missing…", command=self.rest_is_missing)
+        self.rest_btn.pack(side="right")
+        self.reset_btn = ttk.Button(cb, text="Start over…", command=self.reset_counts)
+        self.reset_btn.pack(side="right", padx=8)
+        self.hide_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(cb, text="Hide complete parts", variable=self.hide_var,
+                        command=self.relayout).pack(side="right", padx=8)
+        self.bar_line = tk.Frame(self, bg=C.BORDER, height=1)
+        self.bar_line.pack(side="top", fill="x")
 
         self.canvas = tk.Canvas(self, bg=C.VIEW_BG, highlightthickness=0, bd=0)
         sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
@@ -286,6 +303,7 @@ class PartsGrid(tk.Frame):
         self.canvas.bind("<Leave>", lambda e: (self.canvas.unbind_all("<MouseWheel>"), self._hover(None)))
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Button-1>", self._on_click)
+        self.canvas.bind("<Button-3>", lambda e: self._count_click(e, -1) if self.counting else None)
         self.tiles: dict[int, dict] = {}
         self._imgs: dict[int, ImageTk.PhotoImage] = {}
         self._order: list[int] = []          # tiles shown, in grid order
@@ -295,9 +313,93 @@ class PartsGrid(tk.Frame):
         self._message = ""
         self.set_message("Open a manual to see all of its parts.")
 
+    # ------------------------------------------------------------ counting
+    def toggle_counting(self, on=None):
+        on = (not self.counting) if on is None else on
+        on = bool(on and self.tiles and self.app.set_state)
+        if on == self.counting:
+            return
+        self.counting = on
+        self.count_btn.config(text="Stop counting" if on else "Count pieces",
+                              style="Accent.TButton" if on else "TButton")
+        if on:
+            self.count_bar.pack(side="top", fill="x", before=self.bar_line)
+            self._update_have()
+        else:
+            self.count_bar.pack_forget()
+        self.relayout()
+
+    def _have(self, j) -> int:
+        pe = self.app.index.plist[j]
+        return min(self.app.set_state.have.get(pe.element_id, 0), pe.count)
+
+    def _update_have(self):
+        plist = self.app.index.plist
+        have = [self._have(j) for j in range(len(plist))]
+        done = sum(h >= pe.count for h, pe in zip(have, plist))
+        self.have_label.config(text=f"{sum(have)} of {sum(pe.count for pe in plist)} pieces · "
+                                    f"{done} of {len(plist)} parts complete")
+        self.reset_btn.config(state="normal" if any(have) else "disabled")
+        self.rest_btn.config(state="normal" if any(have) else "disabled")
+
+    def _count_click(self, e, step):
+        """Count a piece in or out; step None = all of them."""
+        n = self._tile_at(e.x, e.y)
+        if n is None:
+            return
+        j = self._order[n]
+        pe, st = self.app.index.plist[j], self.app.set_state
+        have = pe.count if step is None else max(0, min(self._have(j) + step, pe.count))
+        if have:
+            st.have[pe.element_id] = have
+        else:
+            st.have.pop(pe.element_id, None)
+        self.app.library.save()
+        self._update_have()
+        self._draw_tile(n, j, hover=True)
+        # complete parts go only after a pause, so the next click can't hit the tile
+        # that moves into their place
+        if self.hide_var.get():
+            self._later(1200, keep=True)
+
+    def reset_counts(self):
+        if messagebox.askyesno("Start over?", "Set all counts back to 0? Your missing list stays as it is.",
+                               parent=self.app.root):
+            self.app.set_state.have.clear()
+            self.app.library.save()
+            self._update_have()
+            self.relayout()
+
+    def rest_is_missing(self):
+        """Put every piece that wasn't counted on the missing list."""
+        st = self.app.set_state
+        rest = {pe.element_id: pe.count - self._have(j) for j, pe in enumerate(self.app.index.plist)
+                if self._have(j) < pe.count}
+        n = sum(rest.values())
+        if not rest:
+            text = "You have counted every piece, so nothing is missing."
+        else:
+            text = (f"Put the {n} piece{'s' if n != 1 else ''} you haven't counted on your missing list "
+                    f"({len(rest)} different part{'s' if len(rest) != 1 else ''})?")
+        if st.missing:
+            text += f"\n\nThis replaces the {sum(st.missing.values())} now on the list."
+        elif not rest:
+            messagebox.showinfo("All there", text, parent=self.app.root)
+            return
+        if not messagebox.askokcancel("Missing pieces", text, parent=self.app.root):
+            return
+        st.missing.clear()
+        st.missing.update(rest)
+        self.app.library.save()
+        self.app._missing_updated()
+        self.relayout()
+        if rest:
+            self.app.ask_missing()
+
     # ------------------------------------------------------------ building
     def set_message(self, text):
         self.tiles.clear()
+        self.toggle_counting(False)
         self._imgs.clear()
         self._order = []
         self._message = text
@@ -375,10 +477,10 @@ class PartsGrid(tk.Frame):
         self.missing_btn.config(text=f"Missing pieces ({n})…" if n else "Missing pieces…")
 
     # -------------------------------------------------------------- layout
-    def _later(self):
+    def _later(self, ms=150, keep=False):
         if self._after:
             self.after_cancel(self._after)
-        self._after = self.after(150, self.relayout)
+        self._after = self.after(ms, lambda: self.relayout(keep))
 
     def _on_resize(self, e):
         cols = max(1, (e.width - 16) // (self.TILE_W + self.GAP))
@@ -394,6 +496,8 @@ class PartsGrid(tk.Frame):
             info = t.get("info") or {}
             if q and not all(word in t.get("text", "") for word in q.split()):
                 continue
+            if self.counting and self.hide_var.get() and self._have(j) >= self.app.index.plist[j].count:
+                continue
             if mode == 1 and not info.get("todo"):
                 continue
             if mode == 2 and not info.get("missing"):
@@ -401,13 +505,18 @@ class PartsGrid(tk.Frame):
             out.append(j)
         return out
 
-    def relayout(self):
+    def relayout(self, keep=False):
+        """Apply search and filters; keep: stay at the same place in the list."""
+        if self._after:
+            self.after_cancel(self._after)
         self._after = None
+        top = self.canvas.canvasy(0)
         self._order = self.visible() if self.tiles else []
         if self.tiles:
             self.count_label.config(text=f"{len(self._order)} of {len(self.tiles)} parts")
         self._draw()
-        self.canvas.yview_moveto(0)
+        height = float(str(self.canvas.cget("scrollregion")).split()[3])
+        self.canvas.yview_moveto(top / height if keep else 0)
 
     def _origin(self):
         width = max(self.canvas.winfo_width(), 300)
@@ -426,6 +535,7 @@ class PartsGrid(tk.Frame):
                 mode = self.filter_var.get()
                 st = self.app.set_state
                 msg = ("No parts match." if self.search_var.get().strip() else
+                       "Every part here is complete." if self.counting and self.hide_var.get() else
                        "No missing pieces marked yet. Pick a part and set \"I'm missing\" on the right."
                        if mode == self.FILTERS[2] else
                        "Set a bookmark first: go to the step you're building and press the flag "
@@ -453,14 +563,21 @@ class PartsGrid(tk.Frame):
         x, y = self._tile_xy(n)
         W, H = self.TILE_W, self.TILE_H
         pe = self.app.index.plist[j]
-        c.create_rectangle(x, y, x + W, y + H, fill=C.HOVER_BG if hover else C.CARD, outline=C.BORDER,
-                           tags=(tag, "card"))
+        have = self._have(j) if self.counting else 0
+        full = self.counting and have >= pe.count
+        c.create_rectangle(x, y, x + W, y + H, fill=C.HOVER_BG if hover else C.CARD,
+                           outline=C.GOOD if full else C.BORDER, width=2 if full else 1, tags=(tag, "card"))
         c.create_image(x + W // 2, y + 8, image=self._image(j), anchor="n", tags=tag)
-        c.create_text(x + 10, y + 108, text=f"{pe.count}×", anchor="w", fill=C.TEXT, font=F["semibold"], tags=tag)
+        c.create_text(x + 10, y + 108, text=f"{have} of {pe.count}" if self.counting else f"{pe.count}×",
+                      anchor="w", fill=C.GOOD if full else C.TEXT, font=F["semibold"], tags=tag)
         c.create_text(x + W - 10, y + 108, text=pe.element_id, anchor="e", fill=C.MUTED, font=F["small"], tags=tag)
         c.create_text(x + 10, y + 122, text=t["name"], anchor="nw", fill=C.TEXT, font=F["small"],
                       width=W - 22, tags=tag)
-        c.create_text(x + 10, y + H - 14, text=t["state"], anchor="w", fill=getattr(C, t["colour"]),
+        c.create_text(x + 10, y + H - 14, anchor="w",
+                      text=t["state"] if not self.counting else "✓ Complete" if full else
+                      f"{pe.count - have} to go" if have else "Not counted yet",
+                      fill=getattr(C, t["colour"]) if not self.counting else C.GOOD if full else
+                      C.ACCENT if have else C.MUTED,
                       font=F["small"], width=W - 18, tags=tag)
 
     def _tile_at(self, ex, ey):
@@ -490,6 +607,9 @@ class PartsGrid(tk.Frame):
         self._hover(self._tile_at(e.x, e.y))
 
     def _on_click(self, e):
+        if self.counting:
+            self._count_click(e, None if e.state & 0x0001 else 1)
+            return
         n = self._tile_at(e.x, e.y)
         if n is not None:
             self.app.select_part(self._order[n])
@@ -579,10 +699,11 @@ class StepStrip(tk.Frame):
                                dash=() if it["sure"] or red else (4, 3))
             c.create_image(x + W // 2, y + 6, image=self._image(it["j"]), anchor="n")
             c.create_text(x + 10, y + 118, anchor="w", text=f"{it['count']}×", fill=C.TEXT, font=F["title"])
-            tag = (f"{it['missing']} missing" if red else "maybe" if not it["sure"] else "")
+            tag = (f"{it['missing']} missing" if red else "maybe" if not it["sure"] else
+                   f"for {it['times']} builds" if it["times"] > 1 else "")
             if tag:
                 c.create_text(x + W - 10, y + 118, anchor="e", text=tag, font=F["semibold"],
-                              fill="#d13438" if red else C.WARN)
+                              fill="#d13438" if red else C.WARN if not it["sure"] else C.MUTED)
             c.create_text(x + 10, y + 134, anchor="nw", width=W - 16, fill=C.MUTED, font=F["small"],
                           text=self.app.parts_grid._fit(it["name"]) or self.app.index.plist[it["j"]].element_id)
         pieces = sum(it["count"] for it in items if it["sure"])
@@ -824,6 +945,7 @@ class MissingDialog:
         btns.pack(fill="x", pady=(12, 0))
         ttk.Button(btns, text="Close", command=self.close).pack(side="right")
         self.exp = [ttk.Button(btns, text="Copy list", style="Accent.TButton", command=self.copy),
+                    ttk.Button(btns, text="Print…", command=self.print_list),
                     ttk.Button(btns, text="Save as CSV…", command=lambda: self.save("csv")),
                     ttk.Button(btns, text="Save for Rebrickable…", command=lambda: self.save("rebrickable"))]
         for b in self.exp:
@@ -867,6 +989,29 @@ class MissingDialog:
         self.top.clipboard_append(text)
         self.head.config(text="Copied to the clipboard.")
         self.top.after(1800, self.fill)
+
+    def print_list(self):
+        """Save the list as a PDF with pictures and open it, to print it from there."""
+        title = re.sub(r"[^\w\- ]", "", self.app.set_state.title).strip() or "set"
+        path = filedialog.asksaveasfilename(
+            parent=self.top, title="Save the list to print", defaultextension=".pdf",
+            filetypes=[("PDF files", "*.pdf")], initialfile=f"{title} missing.pdf")
+        if not path:
+            return
+        want = {r["element_id"] for r in self.rows}
+        pics = {pe.element_id: cv2.imencode(".png", pe.image)[1].tobytes()
+                for pe in self.app.index.plist if pe.element_id in want and pe.image is not None}
+        try:
+            library.export_pdf(self.rows, self.app.set_state.title, pics, path)
+        except Exception as e:      # e.g. the old list is still open in a PDF reader
+            messagebox.showerror("Couldn't save the list", f"{os.path.basename(path)} couldn't be saved. If it's "
+                                 f"open in another program, close it there first.\n\n{e}", parent=self.top)
+            return
+        self.head.config(text=f"Saved {os.path.basename(path)}. Print it from your PDF reader.")
+        try:
+            os.startfile(path)
+        except OSError:
+            pass                    # no PDF reader: the file is saved anyway
 
     def save(self, kind):
         title = re.sub(r"[^\w\- ]", "", self.app.set_state.title).strip() or "set"
@@ -1879,6 +2024,7 @@ class App:
             self.where = where_added.WhereAdded([path for path, _ in self.books], idx.steps)
             self._uses = idx.all_uses()
             self._build_page_parts()
+            self._update_bookmark()
             if self.settings.step_mode:
                 self.render()
             self.parts_grid.build()
@@ -2290,7 +2436,7 @@ class App:
                 continue
             seen[j] = len(items)
             eid = self.index.plist[j].element_id
-            items.append(dict(j=j, count=e.count, sure=sure, name=self.name_of(eid),
+            items.append(dict(j=j, count=e.count, sure=sure, times=e.times, name=self.name_of(eid),
                               missing=st.missing.get(eid, 0) if st else 0))
         return items        # a "maybe" entry shows up for both look-alikes, marked "maybe"
 
@@ -2429,9 +2575,33 @@ class App:
         self.flag_btn.config(style="Accent.TButton" if here else "TButton",
                              text=self._ic("flag", "Building here" if here else "Bookmark"))
         if st and st.progress_page >= 0 and not here:
-            self.bm_label.config(text=f"Bookmark: {self.page_name(st.progress_page).lower()}")
+            step = self.step_name(st.progress_page)
+            where = f"{step[0].lower() + step[1:]}" if step else self.page_name(st.progress_page).lower()
+            self.bm_label.config(text=f"Bookmark: {where}{self._progress_text()}")
+        elif here:
+            step = self.step_name(self.page)
+            self.bm_label.config(text=(step + self._progress_text()).removeprefix(" · "))
         else:
             self.bm_label.config(text="")
+
+    def step_name(self, g) -> str:
+        """"Step 28" or "Steps 183–186" for a page, "" if it has no step number."""
+        ns = self.index.step_numbers.get(self.pages[g], []) if self.index and g < len(self.pages) else []
+        if not ns or max(ns) - min(ns) + 1 != len(ns):
+            return ""
+        return f"Step {ns[0]}" if len(ns) == 1 else f"Steps {min(ns)}–{max(ns)}"
+
+    def _progress_text(self) -> str:
+        """" · 34% built": the share of all pieces that come before the bookmark."""
+        st = self.set_state
+        if not self.index or not self.index.steps or st.progress_page < 0:
+            return ""
+        done = sum(e.count for e in self.index.steps if self._g_of.get((e.book, e.page), 0) < st.progress_page)
+        percent = int(100 * done / sum(e.count for e in self.index.steps))
+        if percent != st.progress_percent:
+            st.progress_percent = percent
+            self.library.save()
+        return f" · {percent}% built"
 
     # ---------------------------------------------------------------- sets
     def _save_set_state(self):
@@ -2538,7 +2708,8 @@ class App:
         sub.pack(fill="x", padx=10)
         extra = []
         if s.progress_page >= 0:
-            extra.append(f"Bookmark p. {s.progress_page + 1}")
+            extra.append(f"{s.progress_percent}% built" if s.progress_percent >= 0
+                         else f"Bookmark p. {s.progress_page + 1}")
         n = sum(s.missing.values())
         if n:
             extra.append(f"{n} missing")
@@ -2626,7 +2797,7 @@ class App:
                 away = lambda b: min(np.linalg.norm(centre(b) - centre(h)) for h in here)
                 apart = [b for b in boxes if not any(b[0] < h[2] and h[0] < b[2] and b[1] < h[3] and h[1] < b[3]
                                                      for h in here)]
-                boxes = sorted(apart, key=away, reverse=True)[:max(0, e.count - len(here))]
+                boxes = sorted(apart, key=away, reverse=True)[:max(0, e.count // e.times - len(here))]
             out += [(tuple(b), e, True) for b in here] + [(tuple(b), e, False) for b in boxes]
         return out
 
@@ -2689,10 +2860,12 @@ class App:
             box = (h.x * z - p, h.y * z - p, (h.x + h.w) * z + p, (h.y + h.h) * z + p)
             d.rounded_rectangle(box, radius=8, fill=(*col, 38), outline=(*col, 255), width=3)
             label = "maybe" if h.maybe else (f"{h.count}×" if h.count else "")
+            if h.times > 1 and not h.maybe:         # the manual prints the pieces for one
+                label = f"{h.count // h.times}×, built {h.times} times"
             if label:
                 tw = d.textlength(label, font=self._hit_font)
-                bx0, by1 = box[2] - tw - 14, box[1] + 1
-                bx0 = max(bx0, box[0])
+                bx0, by1 = box[2] - tw - 14, max(box[1] + 1, 22)
+                bx0 = min(max(bx0, box[0]), max(0, img.width - tw - 14))
                 d.rounded_rectangle((bx0, by1 - 22, bx0 + tw + 14, by1), radius=8, fill=(*col, 255))
                 d.text((bx0 + 7, by1 - 20), label, font=self._hit_font, fill=(255, 255, 255, 255))
         return Image.alpha_composite(img.convert("RGBA"), over).convert("RGB")
@@ -2845,7 +3018,7 @@ class App:
             if sure:
                 self._query_entries.setdefault(g, []).append(e)
             x0, y0, x1, y1 = e.box
-            hit = finder.Hit(x0, y0, x1 - x0, y1 - y0, 1.0, count=e.count, maybe=not sure)
+            hit = finder.Hit(x0, y0, x1 - x0, y1 - y0, 1.0, count=e.count, maybe=not sure, times=e.times)
             self.results.setdefault(g, finder.PageResult(g)).hits.append(hit)
         self._refresh_results()
         pe = idx.plist[j]
@@ -2862,6 +3035,10 @@ class App:
                     "without a parts box, so it can't be found in the steps.")
         else:
             text = "Some pieces weren't recognised; they may be drawn from another angle."
+        times = sorted({h.times for r in self.results.values() for h in r.hits if h.times > 1 and not h.maybe})
+        if times:
+            text += (f" Some are in a part of the model that you build {' or '.join(map(str, times))} times; "
+                     "they're counted for all of them.")
         if maybe:
             text += f" {maybe} possible match{'es are' if maybe != 1 else ' is'} marked \"maybe\": right-click them to say which part it is."
         info = self.part_info(j)

@@ -16,6 +16,7 @@ lists every page that uses it, with the piece highlighted.
 - Shows "19 of 19 pieces found" by checking against the manual's parts list
 - **All parts** view: every piece of the set with its name, searchable
 - **Missing pieces** list with the steps they block, ready to order
+- **Count pieces** while sorting a used set; the rest goes on the missing list
 - **Bookmark** the step you're building: see which pieces are still to come
 - **Step parts**: big pictures of every part on the page, missing ones in red
 - **Correct a wrong match** with a right-click; it's remembered for the set
@@ -167,6 +168,21 @@ and right-click the model:
 
 Marks are remembered per set, like corrections, and stay on your PC.
 
+## Counting the pieces of a used set
+
+![Counting pieces: two parts are complete](docs/count.png)
+
+Press **Count pieces** in **All parts** and count off what you have:
+
+- **Click** a part for one more, **right-click** for one less, **Shift+click**
+  when you have all of them.
+- **Hide complete parts** leaves only what you're still looking for. Search
+  works too, for example "dark red".
+- **Rest is missing…** puts every piece you haven't counted on the missing
+  list, replacing what was on it.
+
+The counts are saved with the set, so you can stop and go on later.
+
 ## Building: step parts, bookmark and missing pieces
 
 ![Step parts: the parts of the page, a missing one in red](docs/steps.png)
@@ -180,7 +196,9 @@ Marks are remembered per set, like corrections, and stay on your PC.
 - **Bookmark** (flag button above the page, Ctrl+B): mark the step you're
   building. Then each piece says how many are **still to come** from there
   ("4 still to come", "All built"), and the **All parts** filter "Still to
-  come" lists only the pieces you still need.
+  come" lists only the pieces you still need. Next to the button you see the
+  step and how much is built ("Step 28 · 32% built"): the share of all pieces
+  that come before the bookmark. The start screen shows it for each set.
 - **I'm missing:** when a part is picked, set how many of it you're missing
   in the panel on the right. The **Missing pieces** list (Ctrl+M) shows them
   all, with the first step that needs each one.
@@ -191,6 +209,8 @@ Export the list:
 
 - **Copy list**: text with element IDs and quantities, to paste into LEGO's
   Pick a Brick or Bricks & Pieces (they work with element IDs).
+- **Print**: a PDF with a picture of each piece, the pages that need it and a
+  box to tick. It opens in your PDF reader, where you can print it.
 - **Save as CSV**: for a spreadsheet.
 - **Save for Rebrickable**: import it at rebrickable.com as a parts list.
   From there you can export it as a BrickLink wanted list.
@@ -207,6 +227,11 @@ Pieces that touch their neighbour in the parts box are cut apart. The big "2x"
 on a sub-build means "build this twice", so it isn't counted as a piece. Some
 manuals show a bag's biggest pieces next to a photo of the bag when it's time
 to open it. The steps list those pieces again, so the preview isn't counted.
+
+Some parts of a model are built two or more times, but their steps are only
+printed once, with a very large "2x" at the end. When those steps show the
+pieces for one, the app works out which steps belong to it and multiplies
+their pieces. The page then says "1×, built 2 times".
 
 Technic axles of different lengths look the same, so the app also reads the
 length number in the circle next to them (as text in newer manuals, as a
@@ -229,25 +254,27 @@ often than the list says and a look-alike less often, the doubtful entries
 are marked **maybe** for both instead of guessing.
 
 Tested on eight sets ("exact" = the count found is exactly the parts list
-quantity). The settings were only tuned on the first two:
+quantity). The matching settings were tuned on the first two. The rules for
+reading labels and repeated builds were worked out on all eight, so other sets
+may do a bit worse:
 
 | Set | Different pieces | Exact |
 |---|---|---|
-| 9515 (Star Wars, 2012) | 234 | 82% |
-| 42115 (Technic, 2020) | 294 | 85% |
+| 9515 (Star Wars, 2012) | 234 | 85% |
+| 42115 (Technic, 2020) | 294 | 90% |
 | 41395 (Friends, 2020) | 284 | 92% |
-| 76139 (Batman, 2019) | 496 | 92% |
+| 76139 (Batman, 2019) | 496 | 93% |
 | 60215 (City, 2019) | 208 | 88% |
-| 21034 (Architecture, 2017) | 98 | 85% |
+| 21034 (Architecture, 2017) | 98 | 95% |
 | 7965 (Star Wars, 2011) | 249 | 86% |
-| 10497 (Icons, 2022) | 287 | 83% |
+| 10497 (Icons, 2022) | 287 | 96% |
 
 `evaluate.py` measures this again: put each set's PDFs in a folder of its own
 under `testset` and run `.venv\Scripts\python evaluate.py`.
 `make_examples.py` then collects matching picture pairs, for anyone who wants
 to train a better matcher.
 
-Most of what's left on 9515 are minifigure parts (30 of the 42): the manual
+Most of what's left on 9515 are minifigure parts (30 of the 36): the manual
 shows minifigures already built, without a parts box, so there's nothing to
 find. The app says so for those parts ("Minifig part, shown built"). Other
 weak spots: pieces drawn very differently in the steps than in the parts

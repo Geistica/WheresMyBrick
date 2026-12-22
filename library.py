@@ -64,7 +64,9 @@ class SetState:
     last_opened: float = 0.0
     last_page: int = 0                    # page shown when the set was closed
     progress_page: int = -1               # "I'm building here" bookmark (-1 = none)
+    progress_percent: int = -1            # share of the pieces placed before the bookmark (-1 = unknown)
     missing: dict = field(default_factory=dict)   # element ID -> pieces missing
+    have: dict = field(default_factory=dict)      # element ID -> pieces counted off while sorting
     corrections: dict = field(default_factory=dict)  # parts-box entry -> right element ID ("" = none)
     # where a parts-box entry's pieces went on the model, by hand (boxes in PDF points):
     # entry -> {"here": marked boxes, "wrong": estimated boxes that are wrong}
@@ -90,6 +92,7 @@ class Library:
             for d in raw.get("sets", []):
                 s = SetState(**{k: v for k, v in d.items() if k in names})
                 s.missing = {str(k): int(v) for k, v in s.missing.items() if int(v) > 0}
+                s.have = {str(k): int(v) for k, v in s.have.items() if int(v) > 0}
                 s.corrections = {str(k): str(v) for k, v in s.corrections.items()}
                 s.marks = {str(k): {w: [[float(c) for c in b] for b in v.get(w, []) if len(b) == 4]
                                     for w in ("here", "wrong")} for k, v in s.marks.items()}
@@ -178,6 +181,55 @@ def export_text(rows, title: str) -> str:
     lines += ["", f"{sum(r['qty'] for r in rows)} pieces, {len(rows)} different parts.",
               "Order by element ID at LEGO Pick a Brick or Bricks & Pieces."]
     return "\n".join(lines)
+
+
+def export_pdf(rows, title: str, pictures: dict, path: str):
+    """The missing list as an A4 PDF to print: a box to tick, a picture, the name and
+    the pages that need it. pictures: {element ID: PNG data}."""
+    import pymupdf
+    text = lambda s: s.replace("–", "-").encode("latin-1", "replace").decode("latin-1")
+    grey, W, H, M, ROW = (0.4, 0.4, 0.4), 595, 842, 42, 62
+
+    def fit(s, width, size, font="helv"):
+        s = text(s)
+        if pymupdf.get_text_length(s, font, size) <= width:
+            return s
+        while s and pymupdf.get_text_length(s + "...", font, size) > width:
+            s = s[:-1]
+        return s.rstrip(" ,") + "..."
+    doc = pymupdf.open()
+    per_first, per_page = (H - 110 - 50) // ROW, (H - M - 50) // ROW
+    pages = [rows[:per_first]]
+    rest = rows[per_first:]
+    while rest:
+        pages.append(rest[:per_page])
+        rest = rest[per_page:]
+    for k, part in enumerate(pages):
+        page = doc.new_page(width=W, height=H)
+        y = M
+        if k == 0:
+            page.insert_text((M, 58), fit(f"Missing pieces: {title}", W - 2 * M, 18, "hebo"), fontsize=18, fontname="hebo")
+            n = sum(r["qty"] for r in rows)
+            page.insert_text((M, 78), f"{n} piece{'s' if n != 1 else ''}, {len(rows)} different part"
+                                      f"{'s' if len(rows) != 1 else ''}, in the order you need them",
+                             fontsize=10, color=grey)
+            y = 96
+        for r in part:
+            page.draw_rect((M, y + 22, M + 14, y + 36), color=grey, width=1)
+            if r["element_id"] in pictures:
+                page.insert_image((M + 26, y + 5, M + 106, y + ROW - 5), stream=pictures[r["element_id"]])
+            page.insert_text((M + 118, y + 36), f"{r['qty']}×", fontsize=16, fontname="hebo")
+            x, width = M + 160, W - 2 * M - 172
+            name = f"{r['colour']} {r['name']}".strip() or "Part"
+            page.insert_text((x, y + 20), fit(name, width, 11, "hebo"), fontsize=11, fontname="hebo")
+            page.insert_text((x, y + 35), f"Element {r['element_id']}, {r['of']} in the set", fontsize=9, color=grey)
+            where = f"Needed on: {r['pages_text']}" if r["pages_text"] else "Not found in the steps"
+            page.insert_text((x, y + 49), fit(where, width, 9), fontsize=9, color=grey)
+            page.draw_line((M, y + ROW), (W - M, y + ROW), color=(0.85, 0.85, 0.85), width=0.5)
+            y += ROW
+        page.insert_text((M, H - 26), f"Page {k + 1} of {len(pages)}", fontsize=8, color=grey)
+    doc.save(path, garbage=3, deflate=True)
+    doc.close()
 
 
 def export_csv(rows) -> str:

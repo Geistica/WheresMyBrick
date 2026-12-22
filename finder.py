@@ -53,6 +53,7 @@ class Hit:
     isolation: float = 1.0
     count: Optional[int] = None   # the "Nx" label next to the hit, if any
     maybe: bool = False           # not sure: another part looks almost the same
+    times: int = 1                # in a sub-model built this many times (count includes it)
 
 
 @dataclass
