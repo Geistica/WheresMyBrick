@@ -6,9 +6,10 @@ consecutive steps, so what changed between the two pictures is where that step's
 pieces went. Within the changed area, each piece of the step's parts box is
 looked for by its colour.
 
-When the view turned or too much changed at once, nothing is returned: no box is
-better than a wrong one. Tested on twelve sets: 19-45% of the pieces get a box, and in
-samples checked by eye about 5 in 6 boxes were right.
+When the view turned or too much changed at once, a small trained model looks for the
+pieces on the whole drawing. When it isn't sure, nothing is returned: no box is better
+than a wrong one. Tested on twelve sets: about 44% of the pieces get a box, and in
+samples checked by eye about 4 in 5 boxes were right.
 
 Some manuals print a thin red outline around the new pieces. Where a manual does that,
 the outlines are used instead of comparing pictures: clearly more pieces get a
@@ -37,7 +38,7 @@ except ImportError:                  # not trained yet
 Z = 1.5                       # render zoom, pixels per PDF point
 MIN_NCC = 0.88                # previous picture must line up at least this well
 MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
-MIN_SURE = 0.8                # how sure the trained model must be to show a spot
+MIN_SURE = 0.75               # how sure the trained model must be to show a spot
 SCALES = (0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.45, 1.6)    # model compared with the parts box
 LOOK_BACK = 6                 # earlier steps to compare with
 ALL_NEW = 1.8                 # drawing at most this much bigger than the step's pieces: a new sub-model
@@ -69,7 +70,25 @@ def _fill_holes(m):
 
 # what the model judges a possible spot by, in the order of _possible()
 FEATURES = ("fit", "edge", "new", "colour", "margin", "mix", "side", "area", "others", "texture", "pieces",
-            "changed", "change_fits", "light", "copies", "spots", "rank", "scale", "side_fit", "fit_edge")
+            "changed", "change_fits", "light", "copies", "spots", "rank", "scale", "side_fit", "fit_edge",
+            "on_model", "shade", "tint", "lines", "ring", "not_compared")
+
+
+def _look(C_img, C_m, box, p, m) -> list:
+    """How a piece's picture p (mask m) compares with what is drawn in the box."""
+    x, y, w, h = box
+    there, model = C_img[y:y + h, x:x + w], C_m[y:y + h, x:x + w] > 0
+    t = cv2.resize(p, (w, h))
+    k = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST) > 0
+    a, b = np.median(_lab(t)[k], axis=0), np.median(_lab(there)[k], axis=0)
+    # the lines, blurred so that being a pixel off doesn't matter
+    la, lb = (cv2.GaussianBlur(_edges(i), (0, 0), 2)[k] for i in (t, there))
+    lines = float(np.corrcoef(la, lb)[0, 1]) if la.std() > 0 and lb.std() > 0 else 0.0
+    # the piece's outline should be a line in the model too
+    ring = (k ^ (cv2.erode(np.pad(k, 1).astype(np.uint8), np.ones((3, 3), np.uint8))[1:-1, 1:-1] > 0))
+    strong = cv2.dilate(_edges(there), np.ones((3, 3), np.uint8)) > 60
+    return [float(model[k].mean()), min(abs(float(a[0] - b[0])) / 30, 3),
+            min(float(np.hypot(*(a[1:] - b[1:]))) / 20, 3), lines, float(strong[ring].mean())]
 
 
 def _edges(img: np.ndarray) -> np.ndarray:
@@ -531,7 +550,7 @@ class WhereAdded:
         x, y, w, h = st[c][:4]
         return p[y:y + h, x:x + w], (comp[y:y + h, x:x + w] == c).astype(np.uint8)
 
-    def _possible(self, C_img, C_m, changed, e, ents, scale, img) -> list:
+    def _possible(self, C_img, C_m, changed, e, ents, scale, img, compared=True) -> list:
         """Possible spots of a piece, best first: [(box in C_img, measurements)]. Its own
         picture is slid over the changed area at every likely size."""
         cut, (col, area, _) = self._cutout(img, e), self._piece(img, e)
@@ -593,13 +612,25 @@ class WhereAdded:
                 log(len(ents)), min(n_new / max(1, int((C_m > 0).sum())), 1),
                 min(max(log(n_new / max(1, self._pieces_size(img, ents) * scale * scale)), -2), 2),
                 float(col[0]) / 100, log(copies), min(len(best), 5) / 5, float(r < copies),
-                abs(log(z) - 0.1), log(side) * fit, fit * edge]))
+                abs(log(z) - 0.1), log(side) * fit, fit * edge,
+                *_look(C_img, C_m, box, p, m), float(not compared)]))
         return out
 
-    def _learned(self, C_img, C_m, changed, e, ents, scale, img, taken) -> list:
+    def _not_compared(self, img, ents, C_img, C_m) -> dict:
+        """Like _spots(), for a step that can't be compared with an earlier one (the model
+        was turned, say): the trained model judges spots on the whole drawing."""
+        out = {}
+        for e in ents if spot_model else []:
+            boxes = self._learned(C_img, C_m, C_m, e, ents, 1.0, img,
+                                  [b for v in out.values() for b in v], compared=False)
+            if boxes:
+                out[id(e)] = boxes
+        return out
+
+    def _learned(self, C_img, C_m, changed, e, ents, scale, img, taken, compared=True) -> list:
         """Spots the trained model is sure about, for a piece the rules found no spot for."""
         out, copies = [], max(1, e.count // e.times)
-        for box, f in self._possible(C_img, C_m, changed, e, ents, scale, img)[:copies]:
+        for box, f in self._possible(C_img, C_m, changed, e, ents, scale, img, compared)[:copies]:
             x = (np.array(f) - spot_model.MEAN) / spot_model.SPREAD
             sure = 1 / (1 + np.exp(-(x @ spot_model.WEIGHTS[:-1] + spot_model.WEIGHTS[-1])))
             if sure >= MIN_SURE and not any(_overlap(box, o) > 0.5 for o in taken):
@@ -764,9 +795,10 @@ class WhereAdded:
                 if new:
                     found = C_m, new         # a sub-model starts: all of it is new
             if found is None:
-                continue
-            changed, s = found
-            for eid, boxes in self._spots(img, ents, C_img, C_m, changed, s, b[0], b[1]).items():
+                spots = self._not_compared(img, ents, C_img, C_m)
+            else:
+                spots = self._spots(img, ents, C_img, C_m, *found, b[0], b[1])
+            for eid, boxes in spots.items():
                 out[eid] = [((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
                             for x, y, w, h in boxes]
         return out

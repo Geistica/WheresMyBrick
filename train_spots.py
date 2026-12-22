@@ -55,7 +55,7 @@ def main():
         p[out] = judge(fit(X[~out], y[~out], w[~out]), X[out])
     full = w == 1                                # looked at by a person
     print(f"{full.sum()} labelled spots of {len(set(sets))} sets, {int(y[full].sum())} right")
-    for t in (0.6, 0.7, 0.8, 0.9):
+    for t in (0.6, 0.7, 0.75, 0.8, 0.9):
         k = full & (p >= t)
         print(f"  sure at {t:.0%}: {k.sum()} spots, {y[k].mean():.0%} right")
     mu, sd, b = fit(X, y, w)

@@ -151,13 +151,14 @@ piece's colour in there. If the step before shows a separate sub-model, it
 goes back up to six steps. When pieces of the same colour were added at once,
 size and shape decide which is which. If that doesn't give a clear spot,
 a small trained model judges the places where the piece's own picture fits.
+It also does that on the whole drawing when the step can't be compared with an
+earlier one, for example because the model was turned.
 
-It's an estimate, so it stays quiet when unsure: when the model was turned or
-too much changed at once, no box is shown. Tested on twelve sets: depending on
-the set, 19 to 45% of the parts-box pieces get a box (32% overall), and in
-checks by eye about 5 in 6 were in the right place.
+It's an estimate, so it shows no box when unsure. Tested on a sample of pages
+from twelve sets, about 44% of the parts-box pieces get a box (26 to 85%,
+depending on the set), and in checks by eye about 4 in 5 were in the right place.
 
-The model learned from 286 spots in the twelve sets, labelled right or wrong by
+The model learned from 703 spots in the twelve sets, labelled right or wrong by
 eye. `spot_examples.csv` holds their measurements (no pictures), and
 `train_spots.py` trains it again and tests it on sets left out of the training.
 
