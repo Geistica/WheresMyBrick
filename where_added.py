@@ -7,7 +7,7 @@ pieces went. Within the changed area, each piece of the step's parts box is
 looked for by its colour.
 
 When the view turned or too much changed at once, nothing is returned: no box is
-better than a wrong one. Tested on twelve sets: 14-35% of the pieces get a box, and in
+better than a wrong one. Tested on twelve sets: 19-45% of the pieces get a box, and in
 samples checked by eye about 5 in 6 boxes were right.
 
 Some manuals print a thin red outline around the new pieces. Where a manual does that,
@@ -29,11 +29,15 @@ import cv2
 import numpy as np
 import pymupdf
 
+try:
+    import spot_model                # weights, written by train_spots.py
+except ImportError:                  # not trained yet
+    spot_model = None
+
 Z = 1.5                       # render zoom, pixels per PDF point
 MIN_NCC = 0.88                # previous picture must line up at least this well
 MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
-MIN_PICTURE = 0.6             # how well it must fit when only the picture finds it
-MIN_SIDE = 27                 # px; smaller pictures fit by chance
+MIN_SURE = 0.8                # how sure the trained model must be to show a spot
 SCALES = (0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.45, 1.6)    # model compared with the parts box
 LOOK_BACK = 6                 # earlier steps to compare with
 ALL_NEW = 1.8                 # drawing at most this much bigger than the step's pieces: a new sub-model
@@ -61,6 +65,16 @@ def _fill_holes(m):
     f = m.copy()
     cv2.floodFill(f, np.zeros((m.shape[0] + 2, m.shape[1] + 2), np.uint8), (0, 0), 255)
     return m | cv2.bitwise_not(f)
+
+
+# what the model judges a possible spot by, in the order of _possible()
+FEATURES = ("fit", "edge", "new", "colour", "margin", "mix", "side", "area", "others", "texture", "pieces",
+            "changed", "change_fits", "light", "copies", "spots", "rank", "scale", "side_fit", "fit_edge")
+
+
+def _edges(img: np.ndarray) -> np.ndarray:
+    g = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    return np.minimum(cv2.magnitude(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)), 200)
 
 
 def _overlap(a, b) -> float:
@@ -335,7 +349,8 @@ class WhereAdded:
             areas.sort(key=lambda b: -b[2] * b[3])
             return {id(e): areas[:e.count // e.times]} if areas else {}
         area = (closed | openn) * 255
-        return self._spots(img, ents, img[y0:y1, x0:x1], area, OUTLINE_SCALE, x0, y0)
+        return self._spots(img, ents, img[y0:y1, x0:x1], self._page(book, i)[1][y0:y1, x0:x1], area,
+                           OUTLINE_SCALE, x0, y0)
 
     def _region(self, book, i, n):
         """Bounding box (px) of step n's model picture: the drawings right of and
@@ -516,55 +531,89 @@ class WhereAdded:
         x, y, w, h = st[c][:4]
         return p[y:y + h, x:x + w], (comp[y:y + h, x:x + w] == c).astype(np.uint8)
 
-    def _find_picture(self, C_img, changed, e, page_img, taken) -> list:
-        """Second try for a piece without a spot: look for its own picture in the changed
-        area. Finds it between others of its colour, if it's drawn from the same side."""
-        cut = self._cutout(page_img, e)
+    def _possible(self, C_img, C_m, changed, e, ents, scale, img) -> list:
+        """Possible spots of a piece, best first: [(box in C_img, measurements)]. Its own
+        picture is slid over the changed area at every likely size."""
+        cut, (col, area, _) = self._cutout(img, e), self._piece(img, e)
         on = np.argwhere(changed > 0)
-        if cut is None or min(cut[0].shape[:2]) < 12 or not len(on):
+        if cut is None or col is None or min(cut[0].shape[:2]) < 8 or not len(on):
             return []
         p, m = cut
-        pad = 10
-        (ya, xa), (yb, xb) = np.maximum(on.min(0) - pad, 0), on.max(0) + pad
+        w3, copies = np.float32([1.8, 1, 1]), max(1, e.count // e.times)
+        (ya, xa), (yb, xb) = np.maximum(on.min(0) - 14, 0), on.max(0) + 14
         win = C_img[ya:yb, xa:xb]
-        new = cv2.dilate((changed[ya:yb, xa:xb] > 0).astype(np.float32), np.ones((5, 5), np.uint8))
-        lab, win = _lab(win), win.astype(np.float32)
-        hits, copies = [], max(1, e.count // e.times)
+        near = lambda im: (np.sqrt((((_lab(im) - col) / w3) ** 2).sum(2)) < COLOUR_TOL).astype(np.float32)
+        new, same_col = (changed[ya:yb, xa:xb] > 0).astype(np.float32), near(win)
+        edges, winf = _edges(win), win.astype(np.float32)
+        found = []
         for z in SCALES:
             t = cv2.resize(p, None, fx=z, fy=z)
-            k = cv2.resize(m, (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST)
+            k = cv2.resize(m, (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST).astype(np.float32)
             h, w = k.shape
-            if min(h, w) < MIN_SIDE or h >= win.shape[0] or w >= win.shape[1]:
+            if h >= win.shape[0] or w >= win.shape[1] or min(h, w) < 8:
                 continue
-            fit = cv2.matchTemplate(win, t.astype(np.float32), cv2.TM_CCOEFF_NORMED,
-                                    mask=np.dstack([k.astype(np.float32)] * 3))
+            size = k.sum()
+            fit = cv2.matchTemplate(winf, t.astype(np.float32), cv2.TM_CCOEFF_NORMED, mask=np.dstack([k] * 3))
+            edge = cv2.matchTemplate(edges, _edges(t), cv2.TM_CCOEFF_NORMED, mask=k)
             fit[~np.isfinite(fit)] = 0
-            fit[cv2.matchTemplate(new, k.astype(np.float32), cv2.TM_CCORR) < 0.6 * k.sum()] = 0
-            t_lab = _lab(t)
-            for _ in range(copies + 2):
-                _, v, _, (x, y) = cv2.minMaxLoc(fit)
-                if v < MIN_PICTURE:
+            edge[~np.isfinite(edge)] = 0
+            isnew = cv2.matchTemplate(new, k, cv2.TM_CCORR) / size
+            colour = cv2.matchTemplate(same_col, k, cv2.TM_CCORR) / size
+            colour = np.minimum(colour / max(float(near(t)[k > 0].mean()), 0.05), 1.5)
+            mix = fit + 0.6 * edge + 0.5 * np.minimum(colour, 1) + 0.4 * isnew
+            mix[isnew < 0.25] = -9
+            for _ in range(3):
+                _, v, _, (x, y) = cv2.minMaxLoc(mix)
+                if v < 0.5:
                     break
-                d = np.sqrt((((lab[y:y + h, x:x + w] - t_lab) / np.float32([1.8, 1, 1])) ** 2).sum(2))
-                if (d[k > 0] < COLOUR_TOL).mean() >= 0.5:
-                    hits.append((v, z, (int(x + xa), int(y + ya), w, h)))
-                fit[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = 0
-        if not hits:
+                found.append((v, z, (int(x + xa), int(y + ya), w, h),
+                              [float(a[y, x]) for a in (fit, edge, isnew, colour)]))
+                mix[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = -9
+        found.sort(key=lambda f: -f[0])
+        best = []
+        for f in found:
+            if not any(_overlap(f[2], o[2]) > 0.5 for o in best):
+                best.append(f)
+        best = best[:copies + 3]
+        if not best:
             return []
-        scale = max(hits)[1]                 # all copies are drawn at the same size
+        log = lambda v: float(np.log(max(v, 1e-3)))
+        others = sum(1 for o in ents if o is not e and (c := self._piece(img, o)[0]) is not None
+                     and np.linalg.norm((c - col) / w3) < COLOUR_TOL)
+        g = cv2.cvtColor(p, cv2.COLOR_BGR2GRAY).astype(float)
+        inner = cv2.erode(m, np.ones((5, 5), np.uint8)) > 0
+        n_new = float((changed > 0).sum())
         out = []
-        for v, z, b in sorted(hits, reverse=True):
-            if z == scale and not any(_overlap(b, o) > 0.5 for o in taken + out):
-                out.append(b)
-        return out if len(out) <= copies else []       # fits in too many places: unsure
+        for r, (v, z, box, (fit, edge, isnew, colour)) in enumerate(best):
+            rest = [o[0] for o in best[copies:]] if r < copies else [best[0][0]]
+            side = min(box[2:])
+            out.append((box, [
+                fit, edge, isnew, colour, v - (max(rest) if rest else 0.5), v, log(side),
+                log(float(m.sum()) * z * z), min(others, 3), float(g[inner].std()) / 50 if inner.any() else 0.0,
+                log(len(ents)), min(n_new / max(1, int((C_m > 0).sum())), 1),
+                min(max(log(n_new / max(1, self._pieces_size(img, ents) * scale * scale)), -2), 2),
+                float(col[0]) / 100, log(copies), min(len(best), 5) / 5, float(r < copies),
+                abs(log(z) - 0.1), log(side) * fit, fit * edge]))
+        return out
 
-    def _spots(self, img, ents, C_img, changed, scale, x0, y0) -> dict:
+    def _learned(self, C_img, C_m, changed, e, ents, scale, img, taken) -> list:
+        """Spots the trained model is sure about, for a piece the rules found no spot for."""
+        out, copies = [], max(1, e.count // e.times)
+        for box, f in self._possible(C_img, C_m, changed, e, ents, scale, img)[:copies]:
+            x = (np.array(f) - spot_model.MEAN) / spot_model.SPREAD
+            sure = 1 / (1 + np.exp(-(x @ spot_model.WEIGHTS[:-1] + spot_model.WEIGHTS[-1])))
+            if sure >= MIN_SURE and not any(_overlap(box, o) > 0.5 for o in taken):
+                out.append(box)
+        return out
+
+    def _spots(self, img, ents, C_img, C_m, changed, scale, x0, y0) -> dict:
         """{id(entry): [boxes in C_img]} for the pieces of a step. x0, y0: C_img on the page."""
         cands = [self._candidates(C_img, changed, e, scale, img) for e in ents]
         out = self._confirm(img, ents, self._assign(ents, cands), x0, y0)
         for e in ents:
-            if id(e) not in out:
-                boxes = self._find_picture(C_img, changed, e, img, [b for v in out.values() for b in v])
+            if id(e) not in out and spot_model:
+                boxes = self._learned(C_img, C_m, changed, e, ents, scale, img,
+                                      [b for v in out.values() for b in v])
                 if boxes:
                     out[id(e)] = boxes
         return out
@@ -717,7 +766,7 @@ class WhereAdded:
             if found is None:
                 continue
             changed, s = found
-            for eid, boxes in self._spots(img, ents, C_img, changed, s, b[0], b[1]).items():
+            for eid, boxes in self._spots(img, ents, C_img, C_m, changed, s, b[0], b[1]).items():
                 out[eid] = [((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
                             for x, y, w, h in boxes]
         return out

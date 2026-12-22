@@ -149,18 +149,22 @@ the PDF, so the app estimates it: it lines up the step's model picture with
 an earlier step's by many small details, looks at what changed, and finds the
 piece's colour in there. If the step before shows a separate sub-model, it
 goes back up to six steps. When pieces of the same colour were added at once,
-size and shape decide which is which. If the colour alone doesn't give a clear
-spot, the app looks for the piece's own picture in the changed area.
+size and shape decide which is which. If that doesn't give a clear spot,
+a small trained model judges the places where the piece's own picture fits.
 
 It's an estimate, so it stays quiet when unsure: when the model was turned or
 too much changed at once, no box is shown. Tested on twelve sets: depending on
-the set, 14 to 35% of the parts-box pieces get a box, and in checks by eye
-about 5 in 6 were in the right place.
+the set, 19 to 45% of the parts-box pieces get a box (32% overall), and in
+checks by eye about 5 in 6 were in the right place.
+
+The model learned from 286 spots in the twelve sets, labelled right or wrong by
+eye. `spot_examples.csv` holds their measurements (no pictures), and
+`train_spots.py` trains it again and tests it on sets left out of the training.
 
 Some manuals print a thin red outline around the new pieces, like the 76139
 Batmobile. The app notices that and uses the outlines instead, also when the
-view turned: there, about 41% of the pieces get a box instead of 25%, and
-about as many are right.
+view turned: there, clearly more pieces get a box, and about as many are
+right.
 
 Turn it off in Settings
 ("Show where a piece was added on the model").
