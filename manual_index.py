@@ -67,6 +67,8 @@ def _badge_candidates(win: np.ndarray, k: float):
     cyan = ((g - r > 70) & (b - r > 90) & (b > 150) & (g > 110)).astype(np.uint8)
     white = ((b > 215) & (g > 215) & (r > 215)).astype(np.uint8)
     n, lab, stats, _ = cv2.connectedComponentsWithStats(cyan, connectivity=8)
+    if n > 1:                    # a blue page isn't a number, but would get into its picture
+        cyan = cyan * (np.maximum(stats[:, 2], stats[:, 3]) <= 9 * k)[lab].astype(np.uint8)
     for c in range(1, n):
         x, y, cw, ch, area = stats[c]
         if not (0.6 * k <= ch <= 9 * k and area >= 4):
@@ -139,6 +141,42 @@ def text_badges(img: np.ndarray, words, k: float) -> list:
         dark = (patch.max(axis=2) < 80).mean()
         if dark >= 0.45:                           # on a black disc
             out.append((t, (cx, cy)))
+    return out
+
+
+def _badge_areas(img: np.ndarray, centres, k: float) -> np.ndarray:
+    """Mask of the discs and squares the length numbers are printed on. A badge can
+    sit so close to its part that both would be cut out as one piece."""
+    H, W = img.shape[:2]
+    out = np.zeros((H, W), np.uint8)
+    r = int(12 * k)
+    for cx, cy in centres:
+        x0, y0 = max(int(cx) - r, 0), max(int(cy) - r, 0)
+        win = img[y0:int(cy) + r, x0:int(cx) + r]
+        if min(win.shape[:2]) < r:
+            continue
+        for flat in (win.min(axis=2) > 215, win.max(axis=2) < 80):       # white or black
+            flat = flat.astype(np.uint8)
+            n, lab, st, _ = cv2.connectedComponentsWithStats(flat, connectivity=4)
+            best = None
+            for c in range(1, n):
+                x, y, w, h, a = st[c]
+                if x <= cx - x0 <= x + w and y <= cy - y0 <= y + h and 4 * k < min(w, h) \
+                        and max(w, h) < 18 * k and 0.75 < w / h < 1.33 \
+                        and abs(x + w / 2 - (cx - x0)) < 0.3 * w and abs(y + h / 2 - (cy - y0)) < 0.3 * h \
+                        and (best is None or a > st[best][4]):
+                    best = c
+            if best is None:
+                continue
+            m = (lab == best).astype(np.uint8)
+            cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if sum(cv2.contourArea(c) for c in cnts) < 0.65 * st[best][2] * st[best][3]:
+                continue                                   # not a filled disc or square
+            cv2.drawContours(m, cnts, -1, 1, cv2.FILLED)
+            m = cv2.dilate(m, np.ones((9, 9), np.uint8))   # with its outline
+            roi = out[y0:y0 + m.shape[0], x0:x0 + m.shape[1]]
+            roi[m > 0] = 255
+            break
     return out
 
 
@@ -240,6 +278,8 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
     H, W = img.shape[:2]
     text = _words_mask(img.shape, words, k)
     tb = text_badges(img, words, k)
+    badges = _badge_areas(img, [c for _, c in tb] + [(x, y) for x, y, _ in
+                                                    _badge_candidates(img.astype(np.int16), k)], k)
     # Every label proposes the pictures it could belong to; afterwards each picture
     # goes to at most one label, closest pair first (two labels side by side must
     # not both claim the same part).
@@ -270,7 +310,7 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
         edge = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1))
         if edges:
             fg[edge > 160] = 255
-        fg[text[wy0:wy1, wx0:wx1] > 0] = 0
+        fg[(text[wy0:wy1, wx0:wx1] > 0) | (badges[wy0:wy1, wx0:wx1] > 0)] = 0
         if close > 1:
             fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((close, close), np.uint8))
         n, lab, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
@@ -383,6 +423,26 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
     return out
 
 
+def clean_picture(e: Entry) -> np.ndarray:
+    """The entry's picture (BGR) without the label of the part above it, which can
+    reach into the picture's upper left corner. For showing, not for matching."""
+    img, own = e.image, e.mask
+    if img is None or own is None or not (own == 0).any():
+        return img
+    bg = np.median(img[own == 0], axis=0)
+    fg = (np.abs(img.astype(np.int16) - bg).max(axis=2) > 40).astype(np.uint8)
+    n, lab, st, mid = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    near = np.bincount(lab[cv2.dilate(own, np.ones((3, 3), np.uint8)) > 0], minlength=n)
+    h, w = own.shape
+    loose = [c for c in range(1, n) if not near[c] and mid[c][0] < 0.7 * w and mid[c][1] < 0.6 * h]
+    if not loose:
+        return img
+    gone = cv2.dilate(np.isin(lab, loose).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    out = img.copy()
+    out[gone & (own == 0)] = bg
+    return out
+
+
 # ------------------------------------------------------------------ similarity
 
 class Feat:
@@ -448,7 +508,7 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
-CACHE_VERSION = 16
+CACHE_VERSION = 17
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -

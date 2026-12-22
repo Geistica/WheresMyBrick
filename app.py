@@ -420,7 +420,7 @@ class PartsGrid(tk.Frame):
             pe = self.app.index.plist[j]
             im = Image.new("RGB", (self.IMG_W, self.IMG_H), "white")
             if pe.image is not None:
-                part = Image.fromarray(cv2.cvtColor(pe.image, cv2.COLOR_BGR2RGB))
+                part = Image.fromarray(cv2.cvtColor(manual_index.clean_picture(pe), cv2.COLOR_BGR2RGB))
                 s = min(self.IMG_W / part.width, self.IMG_H / part.height, 1.6)
                 part = part.resize((max(1, int(part.width * s)), max(1, int(part.height * s))), Image.LANCZOS)
                 im.paste(part, ((self.IMG_W - part.width) // 2, (self.IMG_H - part.height) // 2))
@@ -669,7 +669,7 @@ class StepStrip(tk.Frame):
             pe = self.app.index.plist[j]
             im = Image.new("RGB", (self.IMG_W, self.IMG_H), "white")
             if pe.image is not None:
-                part = Image.fromarray(cv2.cvtColor(pe.image, cv2.COLOR_BGR2RGB))
+                part = Image.fromarray(cv2.cvtColor(manual_index.clean_picture(pe), cv2.COLOR_BGR2RGB))
                 s = min(self.IMG_W / part.width, self.IMG_H / part.height, 2.2)
                 part = part.resize((max(1, int(part.width * s)), max(1, int(part.height * s))), Image.LANCZOS)
                 im.paste(part, ((self.IMG_W - part.width) // 2, (self.IMG_H - part.height) // 2))
@@ -846,7 +846,7 @@ class CorrectDialog:
             im = Image.new("RGB", (self.IW, self.IH), "white")
             pe = self.app.index.plist[j]
             if pe.image is not None:
-                part = Image.fromarray(cv2.cvtColor(pe.image, cv2.COLOR_BGR2RGB))
+                part = Image.fromarray(cv2.cvtColor(manual_index.clean_picture(pe), cv2.COLOR_BGR2RGB))
                 s = min(self.IW / part.width, self.IH / part.height, 1.6)
                 part = part.resize((max(1, int(part.width * s)), max(1, int(part.height * s))), Image.LANCZOS)
                 im.paste(part, ((self.IW - part.width) // 2, (self.IH - part.height) // 2))
@@ -999,7 +999,7 @@ class MissingDialog:
         if not path:
             return
         want = {r["element_id"] for r in self.rows}
-        pics = {pe.element_id: cv2.imencode(".png", pe.image)[1].tobytes()
+        pics = {pe.element_id: cv2.imencode(".png", manual_index.clean_picture(pe))[1].tobytes()
                 for pe in self.app.index.plist if pe.element_id in want and pe.image is not None}
         try:
             library.export_pdf(self.rows, self.app.set_state.title, pics, path)

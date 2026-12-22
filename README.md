@@ -146,15 +146,23 @@ and deleting the cache doesn't remove them.
 When you pick a piece, the pages that use it also get a dashed **added
 here** box on the model, where that piece went. LEGO doesn't record this in
 the PDF, so the app estimates it: it lines up the step's model picture with
-the previous step's, looks at what changed, and finds the piece's colour in
-there. When pieces of the same colour were added at once, each spot goes to
-the piece whose size fits it.
+an earlier step's by many small details, looks at what changed, and finds the
+piece's colour in there. If the step before shows a separate sub-model, it
+goes back up to six steps. When pieces of the same colour were added at once,
+size and shape decide which is which. If the colour alone doesn't give a clear
+spot, the app looks for the piece's own picture in the changed area.
 
-It's an estimate, so it stays quiet when unsure: when the view turned or
-zoomed, a sub-build starts, or too much changed at once, no box is shown.
-Tested on eight sets: depending on the set, 12 to 25% of the parts-box pieces
-get a box, and in a check by eye (96 pieces) about 5 in 6 were in the right
-place. Turn it off in Settings
+It's an estimate, so it stays quiet when unsure: when the model was turned or
+too much changed at once, no box is shown. Tested on twelve sets: depending on
+the set, 14 to 35% of the parts-box pieces get a box, and in checks by eye
+about 5 in 6 were in the right place.
+
+Some manuals print a thin red outline around the new pieces, like the 76139
+Batmobile. The app notices that and uses the outlines instead, also when the
+view turned: there, about 41% of the pieces get a box instead of 25%, and
+about as many are right.
+
+Turn it off in Settings
 ("Show where a piece was added on the model").
 
 You can also mark the spot yourself. Pick a piece, go to a page that uses it
@@ -253,28 +261,36 @@ The parts list quantities are also used as a check: when a part is found more
 often than the list says and a look-alike less often, the doubtful entries
 are marked **maybe** for both instead of guessing.
 
-Tested on eight sets ("exact" = the count found is exactly the parts list
+Tested on twelve sets ("exact" = the count found is exactly the parts list
 quantity). The matching settings were tuned on the first two. The rules for
-reading labels and repeated builds were worked out on all eight, so other sets
+reading labels and repeated builds were worked out on the first eight, so other sets
 may do a bit worse:
 
 | Set | Different pieces | Exact |
 |---|---|---|
-| 9515 (Star Wars, 2012) | 234 | 85% |
-| 42115 (Technic, 2020) | 294 | 90% |
+| 9515 (Star Wars, 2012) | 234 | 86% |
+| 42115 (Technic, 2020) | 294 | 92% |
 | 41395 (Friends, 2020) | 284 | 92% |
 | 76139 (Batman, 2019) | 496 | 93% |
 | 60215 (City, 2019) | 208 | 88% |
 | 21034 (Architecture, 2017) | 98 | 95% |
 | 7965 (Star Wars, 2011) | 249 | 86% |
 | 10497 (Icons, 2022) | 287 | 96% |
+| 10220 (Creator Expert, 2011) | 233 | 95% |
+| 8110 (Technic, 2011) | 218 | 86% |
+| 70618 (Ninjago, 2017) | 473 | 88% |
+| 75257 (Star Wars, 2019) | 356 | 89% |
+
+The last four were added later, as a check with manuals the rules weren't made
+for. Three of them gave these results straight away. 8110 started at 72%, because
+its length numbers weren't read properly on blue pages; that is fixed now.
 
 `evaluate.py` measures this again: put each set's PDFs in a folder of its own
 under `testset` and run `.venv\Scripts\python evaluate.py`.
 `make_examples.py` then collects matching picture pairs, for anyone who wants
 to train a better matcher.
 
-Most of what's left on 9515 are minifigure parts (30 of the 36): the manual
+Most of what's left on 9515 are minifigure parts (30 of the 32): the manual
 shows minifigures already built, without a parts box, so there's nothing to
 find. The app says so for those parts ("Minifig part, shown built"). Other
 weak spots: pieces drawn very differently in the steps than in the parts

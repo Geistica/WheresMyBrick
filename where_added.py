@@ -1,15 +1,20 @@
 """Where was a piece added? An estimate, from comparing a step's model picture
-with the previous step's.
+with an earlier step's.
 
 LEGO manuals usually draw the model from the same angle and at the same size in
 consecutive steps, so what changed between the two pictures is where that step's
 pieces went. Within the changed area, each piece of the step's parts box is
 looked for by its colour.
 
-When the view turned or zoomed, a sub-build starts, or too much changed at once,
-nothing is returned: no box is better than a wrong one. Tested on eight sets:
-10-25% of the pieces get a box, and in samples checked by eye about 5 in 6 boxes
-were right. Manuals differ in page, parts box and callout colours, so nothing here
+When the view turned or too much changed at once, nothing is returned: no box is
+better than a wrong one. Tested on twelve sets: 14-35% of the pieces get a box, and in
+samples checked by eye about 5 in 6 boxes were right.
+
+Some manuals print a thin red outline around the new pieces. Where a manual does that,
+the outlines are used instead of comparing pictures: clearly more pieces get a
+box, also when the view turned.
+
+Manuals differ in page, parts box and callout colours, so nothing here
 assumes a colour.
 """
 
@@ -18,6 +23,7 @@ from __future__ import annotations
 import re
 import threading
 from collections import Counter
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -25,8 +31,19 @@ import pymupdf
 
 Z = 1.5                       # render zoom, pixels per PDF point
 MIN_NCC = 0.88                # previous picture must line up at least this well
+MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
+MIN_PICTURE = 0.6             # how well it must fit when only the picture finds it
+MIN_SIDE = 27                 # px; smaller pictures fit by chance
+SCALES = (0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.45, 1.6)    # model compared with the parts box
+LOOK_BACK = 6                 # earlier steps to compare with
+ALL_NEW = 1.8                 # drawing at most this much bigger than the step's pieces: a new sub-model
+MIN_DETAILS = 15              # small details that must agree when lining up by them
 MAX_CHANGED = 0.25            # more of the model changed than this: view changed
+MAX_CHANGED_BIG = 0.65        # up to here if the change is about as big as the pieces:
+FITS_PIECES = 1.6             # at most this many times their size
+ALL_NEW_FIRST = 4.0           # like ALL_NEW, for the very first step
 COLOUR_TOL = 16               # Lab distance for "same colour as the piece"
+OUTLINE_SCALE = 1.2           # model compared with the parts box, in manuals with outlines
 NUM_RE = re.compile(r"^\d{1,3}$")
 
 
@@ -44,6 +61,13 @@ def _fill_holes(m):
     f = m.copy()
     cv2.floodFill(f, np.zeros((m.shape[0] + 2, m.shape[1] + 2), np.uint8), (0, 0), 255)
     return m | cv2.bitwise_not(f)
+
+
+def _overlap(a, b) -> float:
+    """Shared part of two (x, y, w, h) boxes, relative to the smaller one."""
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return max(0, w) * max(0, h) / max(1, min(a[2] * a[3], b[2] * b[3]))
 
 
 def _layout(lab: np.ndarray) -> tuple:
@@ -112,6 +136,24 @@ def _is_turn_icon(img: np.ndarray, box) -> bool:
     return d > 100 * g.size and float((a * b).sum()) / d > 0.75
 
 
+def _frame(lab: np.ndarray, bg) -> tuple:
+    """Width of a coloured page frame at the top, bottom, left and right (0: none)."""
+    out = []
+    for side in (lab, lab[::-1], lab.transpose(1, 0, 2), lab[:, ::-1].transpose(1, 0, 2)):
+        rows = side[:side.shape[0] // 8, ::4]
+        n = len(rows)
+        col = np.median(rows[n // 8], axis=0)         # a little inside: the very edge can be cut
+        if np.abs(col - bg).max() < 12:
+            out.append(0)
+            continue
+        same = (np.abs(rows - col).max(axis=2) < 10).mean(axis=1) > 0.9
+        same[:n // 8] = True
+        out.append(int(n if same.all() else same.argmin()))
+        if out[-1] == n:                              # as wide as we look: not a frame
+            out[-1] = 0
+    return tuple(out) if min(out) > 0 else (0, 0, 0, 0)    # one side alone: a shaded page
+
+
 def _model_mask(img: np.ndarray, page: pymupdf.Page, entries, lab, bg, panels) -> np.ndarray:
     """Pixels that belong to drawings (not the page background, text, parts boxes
     or sub-build callouts). Colours differ per manual, so they are measured."""
@@ -126,9 +168,53 @@ def _model_mask(img: np.ndarray, page: pymupdf.Page, entries, lab, bg, panels) -
     for w in page.get_text("words"):
         x0, y0, x1, y1 = (int(v * Z) for v in w[:4])
         m[max(0, y0 - 3):y1 + 3, max(0, x0 - 3):x1 + 3] = 0
-    e = int(14 * Z)              # page edges: frames and bleed from the next page
-    m[:e], m[-e:], m[:, :e], m[:, -e:] = 0, 0, 0, 0
+    top, bottom, left, right = (max(int(14 * Z), f + 6 if f else 0)    # bleed from the next page
+                                for f in _frame(lab, bg))
+    m[:top], m[-bottom:], m[:, :left], m[:, -right:] = 0, 0, 0, 0
     return m
+
+
+# ------------------------------------------------------------ printed outlines
+# Some manuals draw a thin red line around the pieces a step adds.
+
+def _red_lines(img: np.ndarray, panels) -> np.ndarray:
+    """Thin red lines outside parts boxes and callouts (0/1). Red pieces are left out."""
+    b, g, r = (img[..., k].astype(np.int16) for k in range(3))
+    red = ((r > 120) & (r - np.maximum(g, b) > 60) & (np.abs(g - b) < 45)).astype(np.uint8)
+    solid = cv2.dilate(cv2.erode(red, np.ones((5, 5), np.uint8)), np.ones((11, 11), np.uint8))
+    thin = red & (1 - solid)
+    for x, y, w, h in panels:
+        thin[max(0, y - 4):y + h + 4, max(0, x - 4):x + w + 4] = 0
+    n, lab, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(thin, np.ones((3, 3), np.uint8)))
+    big = np.maximum(st[:, 2], st[:, 3]) >= 9
+    big[0] = False
+    return thin & big[lab].astype(np.uint8)
+
+
+def _outlined(lines: np.ndarray) -> tuple:
+    """Areas inside the outlines, small gaps bridged: (closed ones, open ones), 0/1.
+    An outline stays open where another piece covers it; its convex shape is used then."""
+    closed, left, pad = np.zeros_like(lines), lines.copy(), 40
+    for k in (3, 7, 13, 21, 31):
+        c = cv2.morphologyEx(np.pad(left, pad), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        f = (_fill_holes(c * 255)[pad:-pad, pad:-pad] > 0).astype(np.uint8)
+        f = cv2.morphologyEx(f, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+        n, lab, st, _ = cv2.connectedComponentsWithStats(f)
+        big = st[:, 4] >= 150
+        big[0] = False
+        closed |= big[lab].astype(np.uint8)
+        left &= 1 - cv2.dilate(closed, np.ones((9, 9), np.uint8))
+    openn = np.zeros_like(lines)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(left, np.ones((13, 13), np.uint8)))
+    for c in range(1, n):
+        x, y, w, h, _ = st[c]
+        pts = cv2.findNonZero(((lab[y:y + h, x:x + w] == c) & (left[y:y + h, x:x + w] > 0)).astype(np.uint8))
+        if pts is None or len(pts) < 12:
+            continue
+        if min(cv2.minAreaRect(pts)[1]) < 8:           # straight: an arrow
+            continue
+        cv2.fillConvexPoly(openn, cv2.convexHull(pts) + np.int32([[x, y]]), 1)
+    return closed, openn & (1 - closed)
 
 
 class WhereAdded:
@@ -141,7 +227,10 @@ class WhereAdded:
         self._lock = threading.Lock()
         self._pages = {}                  # (book, page) -> (img, mask, numbers)
         self._turns = {}                  # (book, page) -> "turn the model" signs (px)
-        self._num_size = {}               # book -> font size of step numbers
+        self._outlines = {}               # (book, page) -> areas in printed outlines
+        self._has_outlines = {}           # book -> does it print them?
+        self._num_size = {}               # book -> font sizes of step numbers
+        self._step_nums = {}              # (book, page) -> step numbers on it
         self._by_page = {}
         for e in entries:
             self._by_page.setdefault((e.book, e.page), []).append(e)
@@ -153,21 +242,33 @@ class WhereAdded:
             self._docs[book] = pymupdf.open(self.paths[book])
         return self._docs[book]
 
-    def _step_size(self, book):
-        """Font size of the step numbers: the big number size that counts up most
-        steadily over the pages with parts boxes."""
+    def _step_sizes(self, book) -> list:
+        """Font sizes of the step numbers: the big number size that counts up most
+        steadily over the pages with parts boxes, and the similar one of sub-models
+        with steps of their own. (Sub-steps have no parts box above their number.)"""
         if book not in self._num_size:
-            doc, seen = self._doc(book), {}
+            doc, seen, boxed = self._doc(book), {}, Counter()
             pages = sorted(i for b, i in self._by_page if b == book)
-            k = max(0, len(pages) // 2 - 40)
-            for i in pages[k:k + 80]:
-                for n, size, _ in self._numbers(doc[i], None):
+            for i in pages[::max(1, len(pages) // 120)] if len(pages) > 240 else pages:
+                for n, size, bb in self._numbers(doc[i], None):
                     if size >= 14:
-                        seen.setdefault(round(size), set()).add(n)
-            runs = {z: sum(n + 1 in ns for n in ns) for z, ns in seen.items()}
+                        seen.setdefault(round(size), []).append(n)
+                        boxed[round(size)] += any(-5 < bb[1] - e.box[3] < 30 and -30 < e.box[0] - bb[0] < 150
+                                                  for e in self._by_page[(book, i)])
+            runs = {z: sum(n + 1 in set(ns) for n in set(ns)) for z, ns in seen.items()}
             best = max(runs, key=lambda z: (runs[z], z)) if runs else None
-            self._num_size[book] = best if best and runs[best] else None
+            self._num_size[book] = [z for z in runs if 0.7 * best <= z <= 1.45 * best and runs[z] >= 1
+                                    and (z == best or boxed[z] >= max(5, 0.2 * len(seen[z])))] if best and runs[best] else []
         return self._num_size[book]
+
+    def _steps_on(self, book, i) -> list:
+        """The step numbers on a page: [(number, bbox)]."""
+        key = (book, i)
+        if key not in self._step_nums:
+            page, sizes = self._doc(book)[i], self._step_sizes(book)
+            self._step_nums[key] = [(n, bb) for n, size, bb in self._numbers(page, None)
+                                    if any(abs(size - z) < 1.01 for z in sizes)]
+        return self._step_nums[key]
 
     @staticmethod
     def _numbers(page, size):
@@ -183,16 +284,58 @@ class WhereAdded:
         key = (book, i)
         if key not in self._pages:
             page = self._doc(book)[i]
-            size = self._step_size(book)
-            nums = [(n, bb) for n, _, bb in self._numbers(page, size)] if size else []
+            nums = self._steps_on(book, i)
             img = _render(page)
             lab = _lab(img)
             bg, panels = _layout(lab)
             self._pages[key] = (img, _model_mask(img, page, self._by_page.get(key, ()), lab, bg, panels), nums)
             self._turns[key] = [p for p in panels if _is_turn_icon(img, p)]
-            if len(self._pages) > 8:          # keep memory small
+            if self._prints_outlines(book):
+                self._outlines[key] = _outlined(_red_lines(img, panels))
+                if len(self._outlines) > 8:
+                    self._outlines.pop(next(iter(self._outlines)))
+            if len(self._pages) > 12:          # keep memory small
                 self._pages.pop(next(iter(self._pages)))
         return self._pages[key]
+
+    def _prints_outlines(self, book) -> bool:
+        """Does this manual outline the new pieces in red? Red arrows and red pieces
+        are in many manuals, so it has to be so on most of the sampled pages."""
+        if book not in self._has_outlines:
+            pages = sorted(i for b, i in self._by_page if b == book)
+            sample = [pages[int((k + 0.5) * len(pages) / 12)] for k in (3, 8, 5, 10, 1, 6, 9, 2, 7, 4, 11, 0)] \
+                if len(pages) >= 12 else pages
+            yes = seen = 0
+            for i in sample:
+                img = _render(self._doc(book)[i])
+                closed, _ = _outlined(_red_lines(img, _layout(_lab(img))[1]))
+                hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+                red = ((hsv[..., 0] < 8) | (hsv[..., 0] > 172)) & (hsv[..., 1] > 130)
+                n, lab, st, _ = cv2.connectedComponentsWithStats(closed)
+                share = np.bincount(lab[red], minlength=n) / np.maximum(st[:, 4], 1)
+                yes += int(st[1:, 4][share[1:] < 0.35].sum() > 300)
+                seen += 1
+                if seen >= 5 and (yes <= seen // 5 or yes >= 0.8 * seen):
+                    break                       # clear enough
+            self._has_outlines[book] = seen > 0 and yes > 0.5 * seen
+        return self._has_outlines[book]
+
+    def _in_outlines(self, book, i, n, ents, region) -> dict:
+        """Spots of a step's pieces from the outlines printed around them."""
+        x0, y0, x1, y1 = region
+        closed, openn = (a[y0:y1, x0:x1] for a in self._outlines[(book, i)])
+        img = self._page(book, i)[0]
+        if len(ents) == 1:                      # everything outlined is this piece
+            e, areas = ents[0], []
+            for a in (closed, openn):
+                k, _, st, _ = cv2.connectedComponentsWithStats(a)
+                areas += [tuple(int(v) for v in st[c][:4]) for c in range(1, k) if st[c][4] >= 150]
+            _, _, (ph, pw) = self._piece(img, e)
+            areas = [b for b in areas if np.hypot(b[2], b[3]) >= 0.4 * np.hypot(ph, pw)]
+            areas.sort(key=lambda b: -b[2] * b[3])
+            return {id(e): areas[:e.count // e.times]} if areas else {}
+        area = (closed | openn) * 255
+        return self._spots(img, ents, img[y0:y1, x0:x1], area, OUTLINE_SCALE, x0, y0)
 
     def _region(self, book, i, n):
         """Bounding box (px) of step n's model picture: the drawings right of and
@@ -242,6 +385,34 @@ class WhereAdded:
             if best is None or v > best[0]:
                 best = (v, s, 2 * (loc[0] - pad - t.shape[1]), 2 * (loc[1] - pad - t.shape[0]))
         return best
+
+    @staticmethod
+    def _align_details(P_img, C_img, P_m, C_m):
+        """Line up two pictures by many small details (stud patterns, corners), which
+        also works when the model is shifted, zoomed or cut off by the page.
+        Returns (share of details that agree, scale, dx, dy) or None."""
+        grey = lambda im: cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+        near = lambda m: cv2.dilate(m, np.ones((5, 5), np.uint8))
+        sift = cv2.SIFT_create(nfeatures=4000, contrastThreshold=0.02)
+        kp, dp = sift.detectAndCompute(grey(P_img), near(P_m))
+        kc, dc = sift.detectAndCompute(grey(C_img), near(C_m))
+        if dp is None or dc is None or len(kp) < 20 or len(kc) < 20:
+            return None
+        pairs = cv2.BFMatcher().knnMatch(dc, dp, k=2)
+        good = [m[0] for m in pairs if len(m) == 2 and m[0].distance < 0.8 * m[1].distance
+                and abs((kc[m[0].queryIdx].angle - kp[m[0].trainIdx].angle + 180) % 360 - 180) < 12]
+        if len(good) < MIN_DETAILS:
+            return None
+        a = np.float32([kp[m.trainIdx].pt for m in good])
+        b = np.float32([kc[m.queryIdx].pt for m in good])
+        M, ok = cv2.estimateAffinePartial2D(a, b, method=cv2.RANSAC, ransacReprojThreshold=2.5,
+                                            maxIters=5000, confidence=0.999)
+        if M is None:
+            return None
+        s, turn, n = float(np.hypot(M[0, 0], M[1, 0])), np.degrees(np.arctan2(M[1, 0], M[0, 0])), int(ok.sum())
+        if n < MIN_DETAILS or n < 0.3 * len(good) or abs(turn) > 1.5 or not 0.4 < s < 2.5:
+            return None
+        return n / len(good), s, float(M[0, 2]), float(M[1, 2])
 
     @staticmethod
     def _changed(P_img, C_img, P_m, C_m, s, dx, dy):
@@ -329,6 +500,109 @@ class WhereAdded:
             out[id(e)] = [box for box, _ in mine[:max(1, e.count // e.times)]]
         return out
 
+    @staticmethod
+    def _cutout(img, e):
+        """(picture, mask) of the piece alone, cut from its parts box; None if unclear."""
+        x0, y0, x1, y1 = (int(round(v * Z)) for v in e.box)
+        p = img[max(0, y0):y1, max(0, x0):x1]
+        lab = _lab(p)
+        border = np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])
+        m = (np.sqrt(((lab - np.median(border, axis=0)) ** 2).sum(2)) > 14).astype(np.uint8)
+        m = (_fill_holes(cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) * 255) > 0).astype(np.uint8)
+        n, comp, st, _ = cv2.connectedComponentsWithStats(m)
+        if n < 2:
+            return None
+        c = 1 + int(st[1:, 4].argmax())
+        x, y, w, h = st[c][:4]
+        return p[y:y + h, x:x + w], (comp[y:y + h, x:x + w] == c).astype(np.uint8)
+
+    def _find_picture(self, C_img, changed, e, page_img, taken) -> list:
+        """Second try for a piece without a spot: look for its own picture in the changed
+        area. Finds it between others of its colour, if it's drawn from the same side."""
+        cut = self._cutout(page_img, e)
+        on = np.argwhere(changed > 0)
+        if cut is None or min(cut[0].shape[:2]) < 12 or not len(on):
+            return []
+        p, m = cut
+        pad = 10
+        (ya, xa), (yb, xb) = np.maximum(on.min(0) - pad, 0), on.max(0) + pad
+        win = C_img[ya:yb, xa:xb]
+        new = cv2.dilate((changed[ya:yb, xa:xb] > 0).astype(np.float32), np.ones((5, 5), np.uint8))
+        lab, win = _lab(win), win.astype(np.float32)
+        hits, copies = [], max(1, e.count // e.times)
+        for z in SCALES:
+            t = cv2.resize(p, None, fx=z, fy=z)
+            k = cv2.resize(m, (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST)
+            h, w = k.shape
+            if min(h, w) < MIN_SIDE or h >= win.shape[0] or w >= win.shape[1]:
+                continue
+            fit = cv2.matchTemplate(win, t.astype(np.float32), cv2.TM_CCOEFF_NORMED,
+                                    mask=np.dstack([k.astype(np.float32)] * 3))
+            fit[~np.isfinite(fit)] = 0
+            fit[cv2.matchTemplate(new, k.astype(np.float32), cv2.TM_CCORR) < 0.6 * k.sum()] = 0
+            t_lab = _lab(t)
+            for _ in range(copies + 2):
+                _, v, _, (x, y) = cv2.minMaxLoc(fit)
+                if v < MIN_PICTURE:
+                    break
+                d = np.sqrt((((lab[y:y + h, x:x + w] - t_lab) / np.float32([1.8, 1, 1])) ** 2).sum(2))
+                if (d[k > 0] < COLOUR_TOL).mean() >= 0.5:
+                    hits.append((v, z, (int(x + xa), int(y + ya), w, h)))
+                fit[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = 0
+        if not hits:
+            return []
+        scale = max(hits)[1]                 # all copies are drawn at the same size
+        out = []
+        for v, z, b in sorted(hits, reverse=True):
+            if z == scale and not any(_overlap(b, o) > 0.5 for o in taken + out):
+                out.append(b)
+        return out if len(out) <= copies else []       # fits in too many places: unsure
+
+    def _spots(self, img, ents, C_img, changed, scale, x0, y0) -> dict:
+        """{id(entry): [boxes in C_img]} for the pieces of a step. x0, y0: C_img on the page."""
+        cands = [self._candidates(C_img, changed, e, scale, img) for e in ents]
+        out = self._confirm(img, ents, self._assign(ents, cands), x0, y0)
+        for e in ents:
+            if id(e) not in out:
+                boxes = self._find_picture(C_img, changed, e, img, [b for v in out.values() for b in v])
+                if boxes:
+                    out[id(e)] = boxes
+        return out
+
+    def _shape_fit(self, img, e, box) -> float:
+        """How well the piece's own picture fits somewhere around a spot (px), at any
+        likely scale. Low when the piece is placed the other way round, too."""
+        cut = self._cutout(img, e)
+        if cut is None:
+            return 0.0
+        p, m = cut
+        bx, by, bw, bh = box
+        cx, cy, r, best = bx + bw // 2, by + bh // 2, 12 + max(bw, bh) // 3, 0.0
+        for z in SCALES:
+            t = cv2.resize(p, None, fx=z, fy=z).astype(np.float32)
+            k = cv2.resize(m, (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST).astype(np.float32)
+            h, w = k.shape
+            win = img[max(0, cy - h // 2 - r):cy + h // 2 + r, max(0, cx - w // 2 - r):cx + w // 2 + r].astype(np.float32)
+            if min(h, w) < 6 or win.shape[0] <= h or win.shape[1] <= w:
+                continue
+            fit = cv2.matchTemplate(win, t, cv2.TM_CCOEFF_NORMED, mask=np.dstack([k] * 3))
+            best = max(best, float(fit[np.isfinite(fit)].max(initial=0)))
+        return best
+
+    def _confirm(self, img, ents, found: dict, x0, y0) -> dict:
+        """Where a step adds several pieces of nearly the same colour, keep only the
+        spots that also have the piece's shape. x0, y0: where the spots' picture starts."""
+        cols = [self._piece(img, e)[0] for e in ents]
+        out = {}
+        for k, e in enumerate(ents):
+            boxes = found.get(id(e), [])
+            if boxes and any(j != k and c is not None and np.linalg.norm((c - cols[k]) / np.float32([1.8, 1, 1]))
+                             < COLOUR_TOL for j, c in enumerate(cols)):
+                boxes = [b for b in boxes if self._shape_fit(img, e, (b[0] + x0, b[1] + y0, b[2], b[3])) >= MIN_SHAPE]
+            if boxes:
+                out[id(e)] = boxes
+        return out
+
     def _entries_of_step(self, book, i, n, nums):
         """Parts-box entries above step n's number (nearest number wins)."""
         mine = next(bb for k, bb in nums if k == n)
@@ -350,12 +624,6 @@ class WhereAdded:
         return any(dist(mine, x, y) < 1e9 and all(dist(mine, x, y) <= dist(bb, x, y) for k, bb in nums if k != n)
                    for x, y, _, _ in self._turns.get((book, i), []))
 
-    def _previous(self, book, i, n):
-        for j in (i, i - 1, i - 2):
-            if j >= 0 and any(k == n - 1 for k, _ in self._page(book, j)[2]):
-                return j
-        return None
-
     def page(self, book: int, i: int) -> dict:
         """{id(entry): [(x0, y0, x1, y1) in PDF points]} for the entries on a page
         whose spot on the model could be found. Cached."""
@@ -372,6 +640,57 @@ class WhereAdded:
             self.cache[key] = out
             return out
 
+    def _compare(self, book, i, n, C_img, C_m, pieces=0):
+        """(what a step changed, scale), from the closest earlier step that shows the
+        same model from the same side. The step just before may show a sub-model.
+        pieces: size of the step's pieces in their parts box, in pixels."""
+        page = i
+        for back in range(1, LOOK_BACK + 1):
+            k = n - back
+            page = next((j for j in range(page, max(-1, page - 13), -1)
+                         if any(x == k for x, _ in self._steps_on(book, j))), None)
+            if page is None or k < 1:
+                return None
+            a = self._region(book, page, k)
+            if not a:
+                continue
+            P_img, P_m = self._page(book, page)[0], self._page(book, page)[1]
+            P_img, P_m = P_img[a[1]:a[3], a[0]:a[2]], P_m[a[1]:a[3], a[0]:a[2]]
+            al = self._align_details(P_img, C_img, P_m, C_m)
+            sure = al is not None
+            if al is None and back == 1:
+                al = self._align(P_m, C_m)
+                if al is not None and al[0] < MIN_NCC:
+                    al = None
+            if al is None:
+                continue
+            _, s, dx, dy = al
+            changed = self._changed(P_img, C_img, P_m, C_m, s, dx, dy)
+            size, model = (changed > 0).sum(), max(1, (C_m > 0).sum())
+            if size <= MAX_CHANGED * model:
+                return changed, s
+            # big pieces on a small sub-model: fine if the change is about as big as they are
+            if sure and size <= MAX_CHANGED_BIG * model and size <= FITS_PIECES * pieces * s * s:
+                return changed, s
+            if back == 1:
+                return None
+        return None
+
+    def _pieces_size(self, img, ents) -> int:
+        return sum(self._piece(img, e)[1] * (e.count // e.times) for e in ents)
+
+    def _all_new(self, img, C_m, ents, n) -> Optional[float]:
+        """The drawing's scale if it can only show this step's pieces, else None: it's
+        about as big as they are, or a bit bigger in the first step of a sub-model."""
+        pieces = self._pieces_size(img, ents)
+        k = cv2.morphologyEx(C_m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        size = (_fill_holes(k) > 0).sum()
+        if 0 < size <= ALL_NEW * pieces:
+            return 1.0
+        if n == 1 and pieces and size <= ALL_NEW_FIRST * pieces:
+            return float(np.sqrt(size / pieces))
+        return None
+
     def _compute(self, book, i):
         out = {}
         img, m, nums = self._page(book, i)
@@ -379,24 +698,26 @@ class WhereAdded:
             ents = self._entries_of_step(book, i, n, nums)
             if not ents:
                 continue
-            j = None if self._turned(book, i, n, nums) else self._previous(book, i, n)
-            if j is None:
+            if self._prints_outlines(book):
+                b = self._region(book, i, n)
+                for eid, boxes in (self._in_outlines(book, i, n, ents, b) if b else {}).items():
+                    out[eid] = [((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
+                                for x, y, w, h in boxes]
                 continue
-            a, b = self._region(book, j, n - 1), self._region(book, i, n)
-            if not a or not b:
+            b = self._region(book, i, n)
+            if not b:
                 continue
-            P_img, P_m = self._page(book, j)[0], self._page(book, j)[1]
-            P_img, P_m = P_img[a[1]:a[3], a[0]:a[2]], P_m[a[1]:a[3], a[0]:a[2]]
             C_img, C_m = img[b[1]:b[3], b[0]:b[2]], m[b[1]:b[3], b[0]:b[2]]
-            al = self._align(P_m, C_m)
-            if al is None or al[0] < MIN_NCC:
+            found = None if self._turned(book, i, n, nums) else self._compare(
+                book, i, n, C_img, C_m, self._pieces_size(img, ents))
+            if found is None:
+                new = self._all_new(img, C_m, ents, n)
+                if new:
+                    found = C_m, new         # a sub-model starts: all of it is new
+            if found is None:
                 continue
-            _, s, dx, dy = al
-            changed = self._changed(P_img, C_img, P_m, C_m, s, dx, dy)
-            if (changed > 0).sum() > MAX_CHANGED * max(1, (C_m > 0).sum()):
-                continue
-            cands = [self._candidates(C_img, changed, e, s, img) for e in ents]
-            for eid, boxes in self._assign(ents, cands).items():
+            changed, s = found
+            for eid, boxes in self._spots(img, ents, C_img, changed, s, b[0], b[1]).items():
                 out[eid] = [((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
                             for x, y, w, h in boxes]
         return out
