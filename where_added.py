@@ -39,6 +39,7 @@ Z = 1.5                       # render zoom, pixels per PDF point
 MIN_NCC = 0.88                # previous picture must line up at least this well
 MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
 MIN_SURE = 0.75               # how sure the trained model must be to show a spot
+MIN_MAYBE = 0.35              # and to offer it as "maybe here"
 SCALES = (0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.45, 1.6)    # model compared with the parts box
 TRUE_SIZE = (1.5, 1.55, 1.6)  # most manuals draw the model this much bigger than the parts box:
 TRUE_SIZE_BONUS = 0.2         # prefer spots that fit at that size
@@ -279,6 +280,8 @@ class WhereAdded:
         for e in entries:
             self._by_page.setdefault((e.book, e.page), []).append(e)
         self.cache = {}                   # (book, page) -> {id(entry): [boxes in pt]}
+        self.maybe = {}                   # the same for spots the model isn't sure about
+        self._unsure = {}                 # those of the step being worked on, in its picture
 
     # ------------------------------------------------------------ pages
     def _doc(self, book):
@@ -644,13 +647,18 @@ class WhereAdded:
         return out
 
     def _learned(self, C_img, C_m, changed, e, ents, scale, img, taken, compared=True) -> list:
-        """Spots the trained model is sure about, for a piece the rules found no spot for."""
+        """Spots the trained model is sure about, for a piece the rules found no spot for.
+        If it's less sure about its first guess, that goes to self._unsure."""
         out, copies = [], max(1, e.count // e.times)
-        for box, f in self._possible(C_img, C_m, changed, e, ents, scale, img, compared)[:copies]:
+        for k, (box, f) in enumerate(self._possible(C_img, C_m, changed, e, ents, scale, img, compared)[:copies]):
             x = model_input(f, spot_model.MEAN, spot_model.SPREAD)[0]
             sure = 1 / (1 + np.exp(-(x @ spot_model.WEIGHTS)))
-            if sure >= MIN_SURE and not any(_overlap(box, o) > 0.5 for o in taken):
+            if sure < MIN_MAYBE or any(_overlap(box, o) > 0.5 for o in taken):
+                continue
+            if sure >= MIN_SURE:
                 out.append(box)
+            elif k == 0:                # only first guesses were checked to be right often enough
+                self._unsure[id(e)] = [box]
         return out
 
     def _spots(self, img, ents, C_img, C_m, changed, scale, x0, y0) -> dict:
@@ -722,17 +730,19 @@ class WhereAdded:
 
     def page(self, book: int, i: int) -> dict:
         """{id(entry): [(x0, y0, x1, y1) in PDF points]} for the entries on a page
-        whose spot on the model could be found. Cached."""
+        whose spot on the model could be found. Cached. self.maybe has the same for
+        less sure spots of entries without a sure one."""
         key = (book, i)
         with self._lock:
             if key in self.cache:
                 return self.cache[key]
-            out = {}
+            out, maybe = {}, {}
             try:
                 if self._by_page.get(key):
-                    out = self._compute(book, i)
+                    out, maybe = self._compute(book, i)
             except Exception:           # an estimate: never break the app over it
-                out = {}
+                out, maybe = {}, {}
+            self.maybe[key] = maybe     # first: whoever finds the page in cache may read both
             self.cache[key] = out
             return out
 
@@ -788,20 +798,29 @@ class WhereAdded:
         return None
 
     def _compute(self, book, i):
-        out = {}
+        """(spots, spots that are less sure) of a page, both as page() returns them."""
+        out, maybe = {}, {}
         img, m, nums = self._page(book, i)
+
+        def add(b, spots):
+            sure = [o for boxes in spots.values() for o in boxes]
+            unsure = {eid: [o for o in boxes if not any(_overlap(o, s) > 0.5 for s in sure)]
+                      for eid, boxes in self._unsure.items() if eid not in spots}
+            for to, found in ((out, spots), (maybe, unsure)):
+                for eid, boxes in found.items():
+                    if boxes:
+                        to[eid] = [((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
+                                   for x, y, w, h in boxes]
         for n, _ in nums:
             ents = self._entries_of_step(book, i, n, nums)
             if not ents:
                 continue
-            if self._prints_outlines(book):
-                b = self._region(book, i, n)
-                for eid, boxes in (self._in_outlines(book, i, n, ents, b) if b else {}).items():
-                    out[eid] = [((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
-                                for x, y, w, h in boxes]
-                continue
             b = self._region(book, i, n)
             if not b:
+                continue
+            self._unsure = {}
+            if self._prints_outlines(book):
+                add(b, self._in_outlines(book, i, n, ents, b))
                 continue
             C_img, C_m = img[b[1]:b[3], b[0]:b[2]], m[b[1]:b[3], b[0]:b[2]]
             found = None if self._turned(book, i, n, nums) else self._compare(
@@ -814,7 +833,5 @@ class WhereAdded:
                 spots = self._not_compared(img, ents, C_img, C_m)
             else:
                 spots = self._spots(img, ents, C_img, C_m, *found, b[0], b[1])
-            for eid, boxes in spots.items():
-                out[eid] = [((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
-                            for x, y, w, h in boxes]
-        return out
+            add(b, spots)
+        return out, maybe

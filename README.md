@@ -157,8 +157,10 @@ about how a piece looks when it's placed a quarter turn from the parts box.
 It also does that on the whole drawing when the step can't be compared with an
 earlier one, for example because the model was turned.
 
-It's an estimate, so it shows no box when unsure. Tested on a sample of pages
-from twelve sets, about 53% of the parts-box pieces get a box (39 to 71%,
+It's an estimate. Where the app is less sure, it shows a thinner yellow box that
+says **maybe here**: in a check by eye of 155 such spots, 87 were right, 19 wrong
+and 49 couldn't be judged. Below that it shows nothing. Tested on a sample of pages
+from twelve sets, about 53% of the parts-box pieces get a normal box (39 to 71%,
 depending on the set), and in checks by eye about 4 in 5 were in the right place.
 
 The model learned from 866 spots in the twelve sets, labelled right or wrong by
@@ -171,7 +173,7 @@ view turned: there, clearly more pieces get a box, and about as many are
 right.
 
 Turn it off in Settings
-("Show where a piece was added on the model").
+("Show where a piece was added on the model"), or only the "maybe here" boxes.
 
 You can also mark the spot yourself. Pick a piece, go to a page that uses it
 and right-click the model:

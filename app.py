@@ -1301,6 +1301,11 @@ class SettingsDialog:
         ttk.Label(card, style="Muted.TLabel", wraplength=480, justify="left",
                   text="An estimate from comparing each step with the one before. Shown as a dashed "
                        "box, only where the app is fairly sure.").pack(anchor="w", pady=(2, 0))
+        self.maybe_var = tk.BooleanVar(value=st.show_maybe)
+        self.maybe_switch = ttk.Checkbutton(card, text="Also show less sure spots as \"maybe here\"", variable=self.maybe_var,
+                                            style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton",
+                                            state="normal" if st.show_added else "disabled", command=self._set_maybe)
+        self.maybe_switch.pack(anchor="w", pady=(6, 0))
 
         # ---- speed
         card = self._card(f, "Speed")
@@ -1428,6 +1433,12 @@ class SettingsDialog:
 
     def _set_added(self):
         self.app.settings.show_added = bool(self.added_var.get())
+        self.maybe_switch.config(state="normal" if self.app.settings.show_added else "disabled")
+        self._changed()
+        self.app.render()
+
+    def _set_maybe(self):
+        self.app.settings.show_maybe = bool(self.maybe_var.get())
         self._changed()
         self.app.render()
 
@@ -1472,6 +1483,8 @@ class SettingsDialog:
         self.reopen_var.set(new.reopen_last)
         self.names_var.set(new.part_names)
         self.added_var.set(new.show_added)
+        self.maybe_var.set(new.show_maybe)
+        self.maybe_switch.config(state="normal" if new.show_added else "disabled")
         self.updates_var.set(new.check_updates)
         self.app._show_update()
         self.workers_var.set(self._worker_values[0])
@@ -2786,12 +2799,12 @@ class App:
         estimate farthest from the mark stays."""
         if not self.index or self.query is None:
             return []
-        est, out = self._estimates() or {}, []
+        est, unsure, out = self._estimates() or {}, self._maybe_boxes(), []
         marks = self.set_state.marks if self.set_state else {}
         centre = lambda b: np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2])
         for e in self._query_entries.get(self.page, []):
             m = marks.get(self.index.key_of(e), {})
-            here, boxes = m.get("here", []), est.get(id(e), [])
+            here, boxes = m.get("here", []), est.get(id(e), []) + unsure.get(id(e), [])
             boxes = [b for b in boxes if not any(np.abs(np.subtract(b, w)).max() < 1 for w in m.get("wrong", []))]
             if here:
                 away = lambda b: min(np.linalg.norm(centre(b) - centre(h)) for h in here)
@@ -2800,6 +2813,13 @@ class App:
                 boxes = sorted(apart, key=away, reverse=True)[:max(0, e.count // e.times - len(here))]
             out += [(tuple(b), e, True) for b in here] + [(tuple(b), e, False) for b in boxes]
         return out
+
+    def _maybe_boxes(self) -> dict:
+        """{id(entry): [boxes]} the app isn't sure about, for the page shown."""
+        w = getattr(self, "where", None)
+        if not (w and self.settings.show_added and self.settings.show_maybe):
+            return {}
+        return w.maybe.get(self.pages[self.page], {}) if self.pages[self.page] in w.cache else {}
 
     def _estimates(self):
         """{id(entry): [boxes]} for the page shown, or None while it's still being
@@ -2825,7 +2845,7 @@ class App:
             self.root.after(120, lambda: self._poll_added(key))
             return
         self._added_busy = None
-        if self.pages and self.pages[self.page] == key and w.cache[key]:
+        if self.pages and self.pages[self.page] == key and (w.cache[key] or w.maybe[key]):
             self.render()
 
     def _draw_added(self, img: Image.Image, z: float) -> Image.Image:
@@ -2834,16 +2854,21 @@ class App:
             return img
         over = Image.new("RGBA", img.size, (0, 0, 0, 0))
         d = ImageDraw.Draw(over)
-        col = (*C.HIT, 255)
-        for (x0, y0, x1, y1), _, mine in spots:
+        unsure = self._maybe_boxes()
+        for (x0, y0, x1, y1), e, mine in spots:
+            maybe = not mine and (x0, y0, x1, y1) in unsure.get(id(e), [])
+            col = (*(C.MAYBE if maybe else C.HIT), 255)
             p = 4
             bx = (x0 * z - p, y0 * z - p, x1 * z + p, y1 * z + p)
-            d.rectangle(bx, fill=(*C.HIT, 30))
+            if not maybe:
+                d.rectangle(bx, fill=(*C.HIT, 30))
             if mine:
                 d.rectangle(bx, outline=col, width=3)
+            elif maybe:                 # thinner, not filled, in the colour of unsure matches
+                _dashed_rect(d, bx, col, width=2, dash=5, gap=5)
             else:
                 _dashed_rect(d, bx, col, width=3)
-            label = "added here (your mark)" if mine else "added here"
+            label = "added here (your mark)" if mine else "maybe here" if maybe else "added here"
             tw = d.textlength(label, font=self._small_font)
             lx, ly = bx[0], bx[3] + 2
             d.rounded_rectangle((lx, ly, lx + tw + 10, ly + 17), radius=6, fill=col)
@@ -3211,6 +3236,7 @@ def selftest(out_path, pdfs):
         wa = where_added.WhereAdded(list(idx.paths), idx.steps)
         pages = sorted({(e.book, e.page) for e in idx.steps})[:15]
         report["where_added"] = {"pages": len(pages), "pieces_placed": sum(len(wa.page(*bp)) for bp in pages),
+                                 "maybe": sum(len(wa.maybe[bp]) for bp in pages),
                                  "seconds": round(time.time() - t, 1)}
         j = next((k for k, pe in enumerate(idx.plist) if idx.uses(k)), None)
         if j is not None:
