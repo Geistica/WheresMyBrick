@@ -8,7 +8,7 @@ looked for by its colour.
 
 When the view turned or too much changed at once, a small trained model looks for the
 pieces on the whole drawing. When it isn't sure, nothing is returned: no box is better
-than a wrong one. Tested on twelve sets: about 50% of the pieces get a box, and in
+than a wrong one. Tested on twelve sets: about 59% of the pieces get a box, and in
 samples checked by eye about 4 in 5 boxes were right.
 
 Some manuals print a thin red outline around the new pieces. Where a manual does that,
@@ -42,6 +42,7 @@ MIN_NCC = 0.88                # previous picture must line up at least this well
 MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
 MIN_SURE = 0.75               # how sure the trained model must be to show a spot
 MIN_MAYBE = 0.35              # and to offer it as "maybe here"
+MIN_SURE_SUB, MIN_MAYBE_SUB = 0.98, 0.9    # the same in sub-steps: several drawings, more false hits
 SCALES = (0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.45, 1.6)    # model compared with the parts box
 TRUE_SIZE = (1.5, 1.55, 1.6)  # most manuals draw the model this much bigger than the parts box:
 TRUE_SIZE_BONUS = 0.2         # prefer spots that fit at that size
@@ -266,6 +267,20 @@ def _frame(lab: np.ndarray, bg) -> tuple:
     return tuple(out) if min(out) > 0 else (0, 0, 0, 0)    # one side alone: a shaded page
 
 
+def _drop_dividers(m: np.ndarray) -> np.ndarray:
+    """Without the long thin upright or level lines that part the steps of a page (also
+    dashed ones). Drawings are solid, so their own long edges stay."""
+    out = m.copy()
+    for img, res in ((m, out), (m.T, out.T)):          # upright, then level
+        img = np.ascontiguousarray(img)
+        long = cv2.morphologyEx(img, cv2.MORPH_CLOSE, np.ones((31, 1), np.uint8))
+        long = cv2.morphologyEx(long, cv2.MORPH_OPEN, np.ones((int(0.3 * len(img)), 1), np.uint8))
+        thick = cv2.morphologyEx(img, cv2.MORPH_OPEN, np.ones((1, 11), np.uint8))
+        line = long & ~cv2.dilate(thick, np.ones((1, 5), np.uint8))
+        res[cv2.dilate(line, np.ones((1, 5), np.uint8)) & ~thick > 0] = 0
+    return out
+
+
 def _model_mask(img: np.ndarray, page: pymupdf.Page, entries, lab, bg, panels) -> np.ndarray:
     """Pixels that belong to drawings (not the page background, text, parts boxes
     or sub-build callouts). Colours differ per manual, so they are measured."""
@@ -283,7 +298,7 @@ def _model_mask(img: np.ndarray, page: pymupdf.Page, entries, lab, bg, panels) -
     top, bottom, left, right = (max(int(14 * Z), f + 6 if f else 0)    # bleed from the next page
                                 for f in _frame(lab, bg))
     m[:top], m[-bottom:], m[:, :left], m[:, -right:] = 0, 0, 0, 0
-    return m
+    return _drop_dividers(m)
 
 
 # ------------------------------------------------------------ printed outlines
@@ -454,7 +469,7 @@ class WhereAdded:
             return {id(e): areas[:e.count // e.times]} if areas else {}
         area = (closed | openn) * 255
         return self._spots(img, ents, img[y0:y1, x0:x1], self._page(book, i)[1][y0:y1, x0:x1], area,
-                           OUTLINE_SCALE, x0, y0)
+                           OUTLINE_SCALE, x0, y0, False)
 
     def _region(self, book, i, n):
         """Bounding box (px) of step n's model picture: the drawings right of and
@@ -468,14 +483,17 @@ class WhereAdded:
         def dist(bb, cx, cy):
             nx, ny = bb[0] * Z, bb[1] * Z
             return np.hypot(cx - nx, cy - ny) if cx >= nx - 20 and cy >= ny - 20 else 1e9
-        for c in range(1, cnt):
-            x, y, w, h, a = st[c]
-            if a < 3000:
-                continue
-            cx, cy = x + w / 2, y + h / 2
-            mine = dist(num, cx, cy)
-            if mine < 1e9 and all(mine <= dist(bb, cx, cy) for kk, bb in nums if kk != n):
-                keep[lab == c] = 255
+        for smallest in (3000, 700):         # tiny drawings only if there's nothing else
+            for c in range(1, cnt):
+                x, y, w, h, a = st[c]
+                if a < smallest:
+                    continue
+                cx, cy = x + w / 2, y + h / 2
+                mine = dist(num, cx, cy)
+                if mine < 1e9 and all(mine <= dist(bb, cx, cy) for kk, bb in nums if kk != n):
+                    keep[lab == c] = 255
+            if keep.any():
+                break
         if not keep.any():
             return None
         ys, xs = np.nonzero(keep)
@@ -724,14 +742,60 @@ class WhereAdded:
                 out[id(e)] = boxes
         return out
 
+    def _judged(self, C_img, C_m, changed, e, ents, scale, img, compared=True) -> list:
+        """_possible() spots with how sure the trained model is: [(box, 0 to 1)]."""
+        self._check()
+        return [(box, float(1 / (1 + np.exp(-(model_input(f, spot_model.MEAN, spot_model.SPREAD)[0] @ spot_model.WEIGHTS)))))
+                for box, f in self._possible(C_img, C_m, changed, e, ents, scale, img, compared)]
+
+    def _sub_steps(self, book, i, nums) -> Optional[tuple]:
+        """(step, its sub-steps) if the page has one step with all the parts above its big
+        number, and only smaller numbers 1, 2, 3... with drawings. Else None."""
+        ents = self._by_page.get((book, i), [])
+        if len(nums) < 3 or not ents:
+            return None
+        n, bb = max(nums, key=lambda t: t[1][3] - t[1][1])
+        subs = [t for t in nums if t[1] is not bb]
+        if sorted(k for k, _ in subs) != list(range(1, len(subs) + 1)) \
+                or max(b[3] - b[1] for _, b in subs) > 0.95 * (bb[3] - bb[1]) \
+                or any(e.box[3] > bb[1] + 5 or any(b[1] < e.box[3] and b[0] < e.box[0] for _, b in subs) for e in ents) \
+                or n in dict(subs) or self._region(book, i, n):
+            return None
+        return n, sorted(k for k, _ in subs)
+
+    def _in_sub_steps(self, book, i, ents, nums, subs) -> list:
+        """A step's pieces when only its sub-steps have drawings: each piece is looked for
+        in what every sub-step adds. [(region, {id(entry): boxes}, the same less sure)]"""
+        img, m, _ = self._page(book, i)
+        found = {id(e): [] for e in ents}
+        for n in subs:
+            b = self._region(book, i, n)
+            if not b:
+                continue
+            C_img, C_m = img[b[1]:b[3], b[0]:b[2]], m[b[1]:b[3], b[0]:b[2]]
+            new = (C_m, 1.0) if n == 1 else None if self._turned(book, i, n, nums) else \
+                self._compare(book, i, n, C_img, C_m, self._pieces_size(img, ents))
+            compared, new = new is not None, new or (C_m, 1.0)
+            for e in ents:
+                copies = max(1, e.count // e.times)
+                found[id(e)] += [(sure, b, box) for box, sure in
+                                 self._judged(C_img, C_m, new[0], e, [e], new[1], img, compared)[:copies]]
+        out, taken = [], []
+        # the surest first: a spot can only be one piece
+        for sure, e, b, box in sorted(((s, e, b, o) for e in ents for s, b, o in found[id(e)]), key=lambda t: -t[0]):
+            mine = [t for t in out if t[1] is e]
+            if sure < MIN_MAYBE_SUB or len(mine) >= max(1, e.count // e.times) or sure < MIN_SURE_SUB and mine \
+                    or any(b == tb and _overlap(box, o) > 0.5 for tb, o in taken):
+                continue
+            out.append((sure, e, b, box))
+            taken.append((b, box))
+        return [(b, {id(e): [box]}, {}) if s >= MIN_SURE_SUB else (b, {}, {id(e): [box]}) for s, e, b, box in out]
+
     def _learned(self, C_img, C_m, changed, e, ents, scale, img, taken, compared=True) -> list:
         """Spots the trained model is sure about, for a piece the rules found no spot for.
         If it's less sure about its first guess, that goes to self._unsure."""
-        self._check()
         out, copies = [], max(1, e.count // e.times)
-        for k, (box, f) in enumerate(self._possible(C_img, C_m, changed, e, ents, scale, img, compared)[:copies]):
-            x = model_input(f, spot_model.MEAN, spot_model.SPREAD)[0]
-            sure = 1 / (1 + np.exp(-(x @ spot_model.WEIGHTS)))
+        for k, (box, sure) in enumerate(self._judged(C_img, C_m, changed, e, ents, scale, img, compared)[:copies]):
             if sure < MIN_MAYBE or any(_overlap(box, o) > 0.5 for o in taken):
                 continue
             if sure >= MIN_SURE:
@@ -740,10 +804,24 @@ class WhereAdded:
                 self._unsure[id(e)] = [box]
         return out
 
-    def _spots(self, img, ents, C_img, C_m, changed, scale, x0, y0) -> dict:
+    def _spots(self, img, ents, C_img, C_m, changed, scale, x0, y0, overrule=True) -> dict:
         """{id(entry): [boxes in C_img]} for the pieces of a step. x0, y0: C_img on the page."""
         cands = [self._candidates(C_img, changed, e, scale, img) for e in ents]
         out = self._confirm(img, ents, self._assign(ents, cands), x0, y0)
+        # A single piece can only be in one place. If the trained model is sure about another
+        # one and doubts this one, it's right more often than the rules. (With several copies
+        # both can be right.)
+        for e in ents if overrule and spot_model else []:
+            if id(e) not in out or e.count // e.times > 1:
+                continue
+            o = out[id(e)][0]
+            judged = self._judged(C_img, C_m, changed, e, ents, scale, img)
+            box, sure = max(judged, key=lambda j: j[1], default=(None, 0))
+            here = max((s for b, s in judged if _overlap(b, o) > 0.6
+                        and 0.45 < b[2] * b[3] / max(1, o[2] * o[3]) < 2.2), default=0)
+            if sure >= MIN_SURE and here < 0.5 and _overlap(box, o) < 0.3 \
+                    and not any(_overlap(box, b) > 0.5 for k, v in out.items() if k != id(e) for b in v):
+                out[id(e)] = [box]
         for e in ents:
             if id(e) not in out and spot_model:
                 boxes = self._learned(C_img, C_m, changed, e, ents, scale, img,
@@ -931,16 +1009,22 @@ class WhereAdded:
             for to, found in ((out, spots), (maybe, unsure)):
                 for eid, boxes in found.items():
                     if boxes:
-                        to[eid] = [((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
-                                   for x, y, w, h in boxes]
+                        to[eid] = to.get(eid, []) + [
+                            ((b[0] + x) / Z, (b[1] + y) / Z, (b[0] + x + w) / Z, (b[1] + y + h) / Z)
+                            for x, y, w, h in boxes]
+        sub = self._sub_steps(book, i, nums) if spot_model else None
+        if sub:
+            for b, sure, self._unsure in self._in_sub_steps(book, i, self._by_page[(book, i)], nums, sub[1]):
+                add(b, sure)
+            return out, maybe
         for n, _ in nums:
             ents = self._entries_of_step(book, i, n, nums)
             if not ents:
                 continue
             b = self._region(book, i, n)
+            self._unsure = {}
             if not b:
                 continue
-            self._unsure = {}
             if self._prints_outlines(book):
                 add(b, self._in_outlines(book, i, n, ents, b))
                 continue

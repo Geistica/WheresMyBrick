@@ -155,17 +155,23 @@ Most manuals draw the model about 1.55 times as big as the parts box, so places
 that fit at that size come first. The picture is also tried mirrored, which is
 about how a piece looks when it's placed a quarter turn from the parts box.
 It also does that on the whole drawing when the step can't be compared with an
-earlier one, for example because the model was turned.
+earlier one, for example because the model was turned. And if a step adds a single
+piece and the model is sure about another spot than the rules, it overrules them.
+
+Some steps list all their parts at the big number, but only have drawings for
+their sub-steps 1, 2, 3... There, each piece is looked for in all of the small
+drawings, and the model has to be surer to show a box.
 
 It's an estimate. Where the app is less sure, it shows a thinner yellow box that
 says **maybe here**: a bit more than half of those are right. Below that it shows
 nothing. Tested on a sample of pages
-from twelve sets, about 50% of the parts-box pieces get a normal box (40 to 72%,
+from twelve sets, about 59% of the parts-box pieces get a normal box (45 to 70%,
 depending on the set), and in checks by eye about 4 in 5 were in the right place.
 
 The model learned from 1,099 spots in the twelve sets, labelled right or wrong by
 eye. Among other things, it compares the piece's picture with the drawing cell by
-cell (lines, shade and colour), so one part that doesn't match counts. `spot_examples.csv` holds their measurements (no pictures), and
+cell (lines, shade and colour), so one part that doesn't match counts.
+`spot_examples.csv` holds their measurements (no pictures), and
 `train_spots.py` trains it again and tests it on sets left out of the training.
 
 Some manuals print a thin red outline around the new pieces, like the 76139
