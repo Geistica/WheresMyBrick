@@ -1813,9 +1813,8 @@ class App:
                         command=self.toggle_step_mode).pack(side="left", padx=(14, 0))
         self.flag_btn = ttk.Button(tb, text=self._ic("flag", "Bookmark"), command=self.mark_progress)
         self.flag_btn.pack(side="left", padx=(8, 0))
-        self.bm_label = tk.Label(tb, text="", fg=C.MUTED, font=F["small"], cursor="hand2",
+        self.bm_label = tk.Label(tb, text="", fg=C.MUTED, font=F["small"], cursor="hand2", anchor="w",
                                  bg=ttk.Style().lookup("TFrame", "background") or self.bg)
-        self.bm_label.pack(side="left", padx=(8, 0))
         self.bm_label.bind("<Button-1>", lambda e: self.goto_bookmark())
         ttk.Button(tb, text=self._ic("zoom_in", "+"), style="Icon.TButton",
                    command=lambda: self.set_zoom(1.25)).pack(side="right")
@@ -1824,6 +1823,7 @@ class App:
         ttk.Button(tb, text=self._ic("zoom_out", "−"), style="Icon.TButton",
                    command=lambda: self.set_zoom(0.8)).pack(side="right")
         ttk.Button(tb, text=self._ic("list", "Parts list"), command=self.goto_parts_list).pack(side="right", padx=(0, 14))
+        self.bm_label.pack(side="left", padx=(8, 8))     # last: in a narrow window it gives way, not the buttons
         tk.Frame(view, bg=C.BORDER, height=1).pack(side="top", fill="x")
 
         cf = self.page_frame = tk.Frame(view, bg=C.VIEW_BG)
@@ -2194,12 +2194,18 @@ class App:
         st = self.set_state
         todo = None
         if st and st.progress_page >= 0:
-            todo = sum(e.count for e, g in uses if g >= st.progress_page)
+            now = self._model_at(st.progress_page)      # only the model being built
+            todo = sum(e.count for e, g in uses if g >= st.progress_page
+                       and self.index.model_of(e.book, e.page) == now)
         name = self.name_of(pe.element_id)
         return dict(name=name, pages=len({g for _, g in uses}),
-                    found=sum(e.count for e, _ in uses), todo=todo,
+                    found=self.index.pieces([e for e, _ in uses]), todo=todo,
                     missing=st.missing.get(pe.element_id, 0) if st else 0,
                     minifig=bool(MINIFIG_RE.search(name)))
+
+    def _model_at(self, g) -> int:
+        """Which model of a several-models set (3-in-1) page g belongs to."""
+        return self.index.model_of(*self.pages[g]) if self.index and 0 <= g < len(self.pages) else 0
 
     def set_view(self, mode):
         """Show the pages or the grid of all parts."""
@@ -2612,12 +2618,14 @@ class App:
         st = self.set_state
         if not self.index or not self.index.steps or st.progress_page < 0:
             return ""
-        done = sum(e.count for e in self.index.steps if self._g_of.get((e.book, e.page), 0) < st.progress_page)
-        percent = int(100 * done / sum(e.count for e in self.index.steps))
+        now = self._model_at(st.progress_page)
+        steps = [e for e in self.index.steps if self.index.model_of(e.book, e.page) == now]
+        done = sum(e.count for e in steps if self._g_of.get((e.book, e.page), 0) < st.progress_page)
+        percent = int(100 * done / max(1, sum(e.count for e in steps)))
         if percent != st.progress_percent:
             st.progress_percent = percent
             self.library.save()
-        return f" · {percent}% built"
+        return f" · {percent}% of model {now + 1}" if self.index.models else f" · {percent}% built"
 
     # ---------------------------------------------------------------- sets
     def _save_set_state(self):
@@ -3065,7 +3073,8 @@ class App:
             self.results.setdefault(g, finder.PageResult(g)).hits.append(hit)
         self._refresh_results()
         pe = idx.plist[j]
-        sure = sum(h.count for r in self.results.values() for h in r.hits if not h.maybe)
+        found = [e for lst in self._query_entries.values() for e in lst]
+        sure = idx.pieces(found)
         maybe = sum(h.count for r in self.results.values() for h in r.hits if h.maybe)
         pages = sum(1 for r in self.results.values() if any(not h.maybe for h in r.hits))
         if sure == pe.count:
@@ -3082,6 +3091,10 @@ class App:
         if times:
             text += (f" Some are in a part of the model that you build {' or '.join(map(str, times))} times; "
                      "they're counted for all of them.")
+        if idx.models:
+            *most, last = [f"{n} in model {m}" for m, n in enumerate(idx.model_counts(found), 1)]
+            text += (f" This set builds {len(idx.models)} models from the same pieces: "
+                     f"{', '.join(most)} and {last}. The one that needs the most counts.")
         if maybe:
             text += f" {maybe} possible match{'es are' if maybe != 1 else ' is'} marked \"maybe\": right-click them to say which part it is."
         info = self.part_info(j)

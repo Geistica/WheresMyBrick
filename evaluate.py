@@ -39,10 +39,11 @@ def measure(folder: str, catalog, workers=8) -> dict:
     idx.set_corrections({})
     uses = idx.all_uses()
     r.update(list_pieces=sum(p.count for p in idx.plist), step_pieces=sum(e.count for e in idx.steps),
+             models=idx.model_counts(idx.steps),
              maybe=sum(1 for i in range(len(idx.steps)) if len(idx._entry_parts(i)) > 1),
              exact=0, over=0, under=0, none=0, none_minifig=0, wrong=[])
     for j, pe in enumerate(idx.plist):
-        n = sum(e.count for e, sure in uses.get(j, []) if sure)
+        n = idx.pieces([e for e, sure in uses.get(j, []) if sure])
         name = catalog.describe(pe.element_id)
         kind = "exact" if n == pe.count else "none" if n == 0 else "over" if n > pe.count else "under"
         r[kind] += 1
@@ -75,7 +76,8 @@ def main():
         else:
             print(f"{r['set']:>8} {r['parts']:>6} {r['exact']:>6} ({r['exact'] / r['parts']:.0%}) {r['over']:>5} "
                   f"{r['under']:>6} {r['none']:>5} {r['none_minifig']:>9} {r['maybe']:>6} "
-                  f"{r['step_pieces']:>12} / {r['list_pieces']:<6} {r['seconds']:>5.0f}s", flush=True)
+                  f"{r['step_pieces']:>12} / {r['list_pieces']:<6} {r['seconds']:>5.0f}s"
+                  + (f"  models: {r['models']}" if len(r["models"]) > 1 else ""), flush=True)
         with open(os.path.join(ROOT, f"{r['set']}.json"), "w", encoding="utf-8") as fh:
             json.dump(r, fh, indent=1)
 

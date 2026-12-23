@@ -26,7 +26,7 @@ def sigmoid(v):
     return 1 / (1 + np.exp(-np.clip(v, -30, 30)))
 
 
-def fit(X, y, w, l2=5.0, l2_pairs=100.0):
+def fit(X, y, w, l2=5.0, l2_pairs=200.0):
     """(mean, spread, weights with the constant last)."""
     mu, sd = X.mean(0), X.std(0) + 1e-6
     A = model_input(X, mu, sd)

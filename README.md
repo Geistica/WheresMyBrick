@@ -158,7 +158,8 @@ It also does that on the whole drawing when the step can't be compared with an
 earlier one, for example because the model was turned. And if a step adds a single
 piece and the model is sure about another spot than the rules, it overrules them.
 If its best spot is already taken by another piece of about the same size, its next
-best one counts.
+best one counts. The model also looks for the other copies of a piece when the
+rules only found some of them.
 
 Some steps list all their parts at the big number, but only have drawings for
 their sub-steps 1, 2, 3... There, each piece is looked for in all of the small
@@ -170,7 +171,7 @@ nothing. Tested on a sample of pages
 from twelve sets, about 70% of the parts-box pieces get a normal box (59 to 89%,
 depending on the set), and in checks by eye about 4 in 5 were in the right place.
 
-The model learned from 1,099 spots in the twelve sets, labelled right or wrong by
+The model learned from 1,262 spots in the twelve sets, labelled right or wrong by
 eye. Among other things, it compares the piece's picture with the drawing cell by
 cell (lines, shade and colour), so one part that doesn't match counts.
 `spot_examples.csv` holds their measurements (no pictures), and
@@ -263,6 +264,12 @@ printed once, with a very large "2x" at the end. When those steps show the
 pieces for one, the app works out which steps belong to it and multiplies
 their pieces. The page then says "1×, built 2 times".
 
+3-in-1 sets build several models from the same pieces, so their steps need far
+more pieces than the set has. The app then finds the step numbers where a new
+model starts, and counts each model on its own. For every part, the model that
+needs the most is compared with the parts list. The bookmark's "% built" and
+"still to come" are for the model you're building.
+
 Technic axles of different lengths look the same, so the app also reads the
 length number in the circle next to them (as text in newer manuals, as a
 picture in older ones). Left/right versions of a part are told apart by
@@ -283,7 +290,7 @@ The parts list quantities are also used as a check: when a part is found more
 often than the list says and a look-alike less often, the doubtful entries
 are marked **maybe** for both instead of guessing.
 
-Tested on twelve sets ("exact" = the count found is exactly the parts list
+Tested on nineteen sets ("exact" = the count found is exactly the parts list
 quantity). The matching settings were tuned on the first two. The rules for
 reading labels and repeated builds were worked out on the first eight, so other sets
 may do a bit worse:
@@ -302,10 +309,19 @@ may do a bit worse:
 | 8110 (Technic, 2011) | 218 | 86% |
 | 70618 (Ninjago, 2017) | 473 | 88% |
 | 75257 (Star Wars, 2019) | 356 | 89% |
+| 42093 (Technic, 2019) | 105 | 100% |
+| 10265 (Creator Expert, 2020) | 359 | 97% |
+| 31109 (Creator 3-in-1, 2020) | 359 | 90% |
+| 75301 (Star Wars, 2021) | 137 | 85% |
+| 31088 (Creator 3-in-1, 2019) | 83 | 99% |
+| 31120 (Creator 3-in-1, 2021) | 318 | 96% |
+| 31058 (Creator 3-in-1, 2017) | 67 | 93% |
 
-The last four were added later, as a check with manuals the rules weren't made
-for. Three of them gave these results straight away. 8110 started at 72%, because
-its length numbers weren't read properly on blue pages; that is fixed now.
+The last eleven were added later, as a check with manuals the rules weren't made
+for. Nine of them gave these results straight away. 8110 started at 72%, because
+its length numbers weren't read properly on blue pages. 31109 started at 11%,
+because its three models were added up. Both are fixed now, and the other three
+3-in-1 sets were only tried after that.
 
 `evaluate.py` measures this again: put each set's PDFs in a folder of its own
 under `testset` and run `.venv\Scripts\python evaluate.py`.

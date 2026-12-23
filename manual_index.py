@@ -508,7 +508,7 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
-CACHE_VERSION = 17
+CACHE_VERSION = 18
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -
@@ -585,6 +585,24 @@ class Index:
 
     learned: dict = field(default_factory=dict)  # doubtful step entry -> part, from corrected look-alikes
     step_numbers: dict = field(default_factory=dict)  # (book, page) -> step numbers printed on it
+    models: list = field(default_factory=list)   # (book, page) where each model starts, if the set
+                                                 # builds several from the same pieces (3-in-1)
+
+    # -------------------------------------------------- several models from one set
+    def model_of(self, book: int, page: int) -> int:
+        return _model_of(self.models, book, page)
+
+    def model_counts(self, entries) -> list:
+        """Pieces in these step entries, for each model of the set."""
+        out = [0] * max(1, len(self.models))
+        for e in entries:
+            out[self.model_of(e.book, e.page)] += e.count
+        return out
+
+    def pieces(self, entries) -> int:
+        """Pieces needed for these step entries. Models built from the same pieces
+        aren't added up: the one that needs the most counts."""
+        return max(self.model_counts(entries))
 
     # -------------------------------------------------- corrections by hand
     def key_of(self, e: Entry) -> str:
@@ -686,31 +704,37 @@ class Index:
         shown as "maybe" for both. Nothing is moved from A to B: picking for the
         totals moved pieces to the wrong part more often than not."""
         gap = CHECK_GAP if gap is None else gap
-        found = {}
+        found = {}                    # (part, model) -> pieces
         fixed = {**self.learned, **self.fixed}
+        model = [self.model_of(e.book, e.page) for e in self.steps]
         for i, c in enumerate(self.cands):
             if i in fixed:
                 if fixed[i] >= 0:
-                    found[fixed[i]] = found.get(fixed[i], 0) + self.steps[i].count
+                    key = (fixed[i], model[i])
+                    found[key] = found.get(key, 0) + self.steps[i].count
             elif c and (len(c) < 2 or c[0][0] - c[1][0] >= MAYBE_MARGIN):
-                found[c[0][1]] = found.get(c[0][1], 0) + self.steps[i].count
-        surplus = {j: n - self.plist[j].count for j, n in found.items() if n > self.plist[j].count}
-        deficit = {j: pe.count - found.get(j, 0) for j, pe in enumerate(self.plist) if found.get(j, 0) < pe.count}
+                key = (c[0][1], model[i])
+                found[key] = found.get(key, 0) + self.steps[i].count
+        surplus = {(j, m): n - self.plist[j].count for (j, m), n in found.items() if n > self.plist[j].count}
+        models = range(max(1, len(self.models)))
+        # one of several models may well leave a part over: only parts short in all of them count
+        deficit = {(j, m): pe.count - found.get((j, m), 0) for j, pe in enumerate(self.plist)
+                   if all(found.get((j, k), 0) < pe.count for k in models) for m in models}
         options = []
         for i, c in enumerate(self.cands):
-            if i in fixed or not c or c[0][1] not in surplus or (len(c) > 1 and c[0][0] - c[1][0] < MAYBE_MARGIN):
+            if i in fixed or not c or (c[0][1], model[i]) not in surplus or (len(c) > 1 and c[0][0] - c[1][0] < MAYBE_MARGIN):
                 continue
             for sc, k in c[1:]:
-                if k in deficit and c[0][0] - sc < gap:
+                if (k, model[i]) in deficit and c[0][0] - sc < gap:
                     options.append((c[0][0] - sc, i, c[0][1], k))
                     break
         self.checks = {}
         for g, i, a, k in sorted(options):
-            n = self.steps[i].count
-            if surplus.get(a, 0) >= n and deficit.get(k, 0) >= 1:
+            n, a, b = self.steps[i].count, (a, model[i]), (k, model[i])
+            if surplus.get(a, 0) >= n and deficit.get(b, 0) >= 1:
                 self.checks[i] = k
                 surplus[a] -= n
-                deficit[k] -= n
+                deficit[b] -= n
         return self.checks
 
     def entry_at(self, book: int, page: int, rect) -> Optional[tuple]:
@@ -973,7 +997,52 @@ def _rank(members, ranked, duels) -> list:
     return [(score[a], a)] + sorted(rest, reverse=True)
 
 
-def resolve_lookalikes(steps, plist, cands, groups, duels) -> tuple:
+MODELS_FROM = 1.3     # steps with this many times the set's pieces: several models
+MODEL_COST = 0.05     # each model has to save this share of the pieces in over-counts
+
+
+def _model_of(models: list, book: int, page: int) -> int:
+    return max(0, sum(m <= (book, page) for m in models) - 1)
+
+
+def find_models(steps, plist, cands, numbers: list) -> list:
+    """Where each model starts, for sets that build several from the same pieces
+    (3-in-1): [(book, page), ...], or [] for a normal set.
+
+    numbers: [(book, page, highest step number)] in page order. Step numbers also
+    restart for sub-models and new books, so restarts only count when the steps need
+    far more pieces than the set has. Then the cuts are chosen so that no model needs
+    more of a part than the parts list says."""
+    have = sum(p.count for p in plist)
+    if not have or sum(e.count for e in steps) < MODELS_FROM * have:
+        return []
+    starts, prev, book = [], 0, None
+    for b, q, n in numbers:
+        if book != b or (n < 0.6 * prev and prev - n > 8):
+            starts.append((b, q))
+        prev, book = n, b
+    if len(starts) < 2:
+        return []
+    need = np.zeros((len(starts), len(plist)), int)
+    for e, c in zip(steps, cands):
+        if c:
+            need[_model_of(starts, e.book, e.page), c[0][1]] += e.count
+    count = np.array([p.count for p in plist])
+    # best[i]: (cost, starts) for everything before restart i
+    best = [(0.0, [])]
+    for i in range(1, len(starts) + 1):
+        options = []
+        for k in range(i):
+            over = np.maximum(need[k:i].sum(0) - count, 0).sum()
+            same_book = k > 0 and starts[k][0] == starts[k - 1][0]
+            options.append((best[k][0] + over + have * (MODEL_COST + 0.02 * same_book), best[k][1] + [starts[k]]))
+        best.append(min(options))
+    single = np.maximum(need.sum(0) - count, 0).sum() + have * MODEL_COST
+    cost, cuts = best[-1]
+    return cuts if len(cuts) > 1 and single - cost > 0.2 * have else []
+
+
+def resolve_lookalikes(steps, plist, cands, groups, duels, models=()) -> tuple:
     """(new candidates per step entry, from its group, the duels and the quantities;
     the entries that turned out not to belong to their group)."""
     left: set = set()
@@ -994,11 +1063,20 @@ def resolve_lookalikes(steps, plist, cands, groups, duels) -> tuple:
             ranked.append(([i for i in g if i not in odd], r2))
     # quantities: a doubtful group can only be a part with enough pieces left
     total = [sum(steps[i].count for i in g) for g, _ in ranked]
-    used: dict = {}
+    need: list = [{} for _ in ranked]                 # the same for each model of the set
+    for d, (g, _) in zip(need, ranked):
+        for i in g:
+            m = _model_of(models, steps[i].book, steps[i].page)
+            d[m] = d.get(m, 0) + steps[i].count
+    used: dict = {}                                   # (part, model) -> pieces
+
+    def use(j, k):
+        for m, n in need[k].items():
+            used[(j, m)] = used.get((j, m), 0) + n
     doubtful = []
     for k, (g, r) in enumerate(ranked):
         if r and (len(r) < 2 or r[0][0] - r[1][0] >= MAYBE_MARGIN):
-            used[r[0][1]] = used.get(r[0][1], 0) + total[k]
+            use(r[0][1], k)
         elif r:
             doubtful.append(k)
     for k in sorted(doubtful, key=lambda k: -total[k]):
@@ -1008,12 +1086,12 @@ def resolve_lookalikes(steps, plist, cands, groups, duels) -> tuple:
             continue
         close = [j for sc, j in r if top - sc < MAYBE_MARGIN]
         for free in (used, {}):       # with what's left; else with the whole quantity
-            fit = [j for j in close if free.get(j, 0) + total[k] <= plist[j].count]
+            fit = [j for j in close if all(free.get((j, m), 0) + n <= plist[j].count for m, n in need[k].items())]
             if fit:
                 break
         if len(fit) == 1:
             j = fit[0]
-            used[j] = used.get(j, 0) + total[k]
+            use(j, k)
             ranked[k] = (g, [(top, j)] + sorted(((min(sc, top - CHECK_GAP), q) for sc, q in r if q != j), reverse=True))
     out = [[] for _ in steps]
     for g, r in ranked:
@@ -1173,6 +1251,11 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
             if steps[i].times == 1:
                 steps[i].times = times
                 steps[i].count *= times
+    numbers = {}
+    for b in range(len(paths)):
+        for q, n in find_steps(marks, b):
+            numbers.setdefault((b, q), []).append(n[0])
+    models: list = []
     cands: list = []
     group, similar = list(range(len(steps))), {}
     if plist and steps:
@@ -1194,6 +1277,7 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
             cands = []
             for f in [ex.submit(_mirror_job, items[i:i + 24]) for i in range(0, len(items), 24)]:
                 cands += f.result()
+            models = find_models(steps, plist, cands, [(*k, max(v)) for k, v in sorted(numbers.items())])
             if scale is not None:
                 groups, links = ex.submit(_group_job, steps).result()
                 near = [[] for _ in steps]
@@ -1204,7 +1288,7 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
                 items, duels = list(zip(steps, near)), []
                 for f in [ex.submit(_duel_job, (plist, scale, items[i:i + 100])) for i in range(0, len(items), 100)]:
                     duels += f.result()
-                cands, left = resolve_lookalikes(steps, plist, cands, groups, duels)
+                cands, left = resolve_lookalikes(steps, plist, cands, groups, duels, models)
                 for n, g in enumerate(groups):
                     for i in g:
                         group[i] = n
@@ -1218,10 +1302,8 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
                 progress(2 * len(jobs), 2 * len(jobs))
     for e in steps:          # step crops aren't needed after matching
         e.image = e.mask = None
-    idx = Index(list(paths), plist, steps, cands, group=group, similar=similar)
-    for b in range(len(paths)):
-        for q, n in find_steps(marks, b):
-            idx.step_numbers.setdefault((b, q), []).append(n[0])
+    idx = Index(list(paths), plist, steps, cands, group=group, similar=similar,
+                step_numbers=numbers, models=models)
     idx.compute_checks()
     return idx
 

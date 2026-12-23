@@ -40,7 +40,7 @@ except ImportError:                  # not trained yet
 Z = 1.5                       # render zoom, pixels per PDF point
 MIN_NCC = 0.88                # previous picture must line up at least this well
 MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
-MIN_SURE = 0.75               # how sure the trained model must be to show a spot
+MIN_SURE = 0.7                # how sure the trained model must be to show a spot
 MIN_MAYBE = 0.35              # and to offer it as "maybe here"
 SAME_SIZE = 0.4               # boxes of two pieces only rule each other out if about this similar in size
 MIN_SURE_SUB, MIN_MAYBE_SUB = 0.98, 0.9    # the same in sub-steps: several drawings, more false hits
@@ -799,18 +799,19 @@ class WhereAdded:
             taken.append((b, box))
         return [(b, {id(e): [box]}, {}) if s >= MIN_SURE_SUB else (b, {}, {id(e): [box]}) for s, e, b, box in out]
 
-    def _learned(self, C_img, C_m, changed, e, ents, scale, img, taken, compared=True) -> list:
-        """Spots the trained model is sure about, for a piece the rules found no spot for.
+    def _learned(self, C_img, C_m, changed, e, ents, scale, img, taken, compared=True, have=()) -> list:
+        """Spots the trained model is sure about, for a piece the rules found no spot for,
+        or not enough of them (have: those they found).
         If it's less sure about its first guess, that goes to self._unsure."""
-        out, copies = [], max(1, e.count // e.times)
+        out, copies = [], max(1, e.count // e.times) - len(have)
         for k, (box, sure) in enumerate(self._judged(C_img, C_m, changed, e, ents, scale, img, compared)):
-            if sure < MIN_MAYBE or any(_same_spot(box, o) for o in taken) or any(_overlap(box, o) > 0.5 for o in out):
+            if sure < MIN_MAYBE or any(_same_spot(box, o) for o in taken) or any(_overlap(box, o) > 0.5 for o in [*out, *have]):
                 continue
             if sure >= MIN_SURE:        # the next guesses count, too, if a better one is taken
                 if len(out) == copies:
                     break
                 out.append(box)
-            elif k == 0:                # only first guesses were checked to be right often enough
+            elif k == 0 and not have:   # only first guesses were checked to be right often enough
                 self._unsure[id(e)] = [box]
         return out
 
@@ -838,6 +839,12 @@ class WhereAdded:
                                       [b for v in out.values() for b in v])
                 if boxes:
                     out[id(e)] = boxes
+        # the rules often find only some of a piece's copies
+        for e in ents if spot_model else []:
+            have = out.get(id(e), [])
+            if have and len(have) < e.count // e.times:
+                out[id(e)] = have + self._learned(C_img, C_m, changed, e, ents, scale, img,
+                                                  [b for k, v in out.items() if k != id(e) for b in v], have=have)
         return out
 
     def _shape_fit(self, img, e, box) -> float:
