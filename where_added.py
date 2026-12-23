@@ -40,6 +40,9 @@ MIN_NCC = 0.88                # previous picture must line up at least this well
 MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
 MIN_SURE = 0.75               # how sure the trained model must be to show a spot
 SCALES = (0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.45, 1.6)    # model compared with the parts box
+TRUE_SIZE = (1.5, 1.55, 1.6)  # most manuals draw the model this much bigger than the parts box:
+TRUE_SIZE_BONUS = 0.2         # prefer spots that fit at that size
+MIRRORED_NEEDS = 0.1          # a mirrored picture (piece turned a quarter) must fit this much better
 LOOK_BACK = 6                 # earlier steps to compare with
 ALL_NEW = 1.8                 # drawing at most this much bigger than the step's pieces: a new sub-model
 MIN_DETAILS = 15              # small details that must agree when lining up by them
@@ -72,6 +75,14 @@ def _fill_holes(m):
 FEATURES = ("fit", "edge", "new", "colour", "margin", "mix", "side", "area", "others", "texture", "pieces",
             "changed", "change_fits", "light", "copies", "spots", "rank", "scale", "side_fit", "fit_edge",
             "on_model", "shade", "tint", "lines", "ring", "not_compared")
+
+
+def model_input(X, mean, spread) -> np.ndarray:
+    """Rows of measurements as the model takes them: scaled, plus every pair multiplied,
+    so that it can weigh combinations (a good fit says more for a big piece, say)."""
+    Z = np.clip((np.atleast_2d(X) - np.asarray(mean)) / np.asarray(spread), -3, 3)
+    a, b = np.triu_indices(Z.shape[1])
+    return np.c_[Z, Z[:, a] * Z[:, b], np.ones(len(Z))]
 
 
 def _look(C_img, C_m, box, p, m) -> list:
@@ -552,11 +563,13 @@ class WhereAdded:
 
     def _possible(self, C_img, C_m, changed, e, ents, scale, img, compared=True) -> list:
         """Possible spots of a piece, best first: [(box in C_img, measurements)]. Its own
-        picture is slid over the changed area at every likely size."""
+        picture is slid over the changed area at every likely size, as it is and mirrored:
+        that's about how a piece looks when it's placed a quarter turn from there."""
         cut, (col, area, _) = self._cutout(img, e), self._piece(img, e)
         on = np.argwhere(changed > 0)
         if cut is None or col is None or min(cut[0].shape[:2]) < 8 or not len(on):
             return []
+        pics = [cut, tuple(np.ascontiguousarray(a[:, ::-1]) for a in cut)]
         p, m = cut
         w3, copies = np.float32([1.8, 1, 1]), max(1, e.count // e.times)
         (ya, xa), (yb, xb) = np.maximum(on.min(0) - 14, 0), on.max(0) + 14
@@ -565,9 +578,9 @@ class WhereAdded:
         new, same_col = (changed[ya:yb, xa:xb] > 0).astype(np.float32), near(win)
         edges, winf = _edges(win), win.astype(np.float32)
         found = []
-        for z in SCALES:
-            t = cv2.resize(p, None, fx=z, fy=z)
-            k = cv2.resize(m, (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST).astype(np.float32)
+        for z, side in [(z, s) for z in sorted({*SCALES, *TRUE_SIZE}) for s in (0, 1)]:
+            t = cv2.resize(pics[side][0], None, fx=z, fy=z)
+            k = cv2.resize(pics[side][1], (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST).astype(np.float32)
             h, w = k.shape
             if h >= win.shape[0] or w >= win.shape[1] or min(h, w) < 8:
                 continue
@@ -580,13 +593,16 @@ class WhereAdded:
             colour = cv2.matchTemplate(same_col, k, cv2.TM_CCORR) / size
             colour = np.minimum(colour / max(float(near(t)[k > 0].mean()), 0.05), 1.5)
             mix = fit + 0.6 * edge + 0.5 * np.minimum(colour, 1) + 0.4 * isnew
+            if z in TRUE_SIZE:
+                mix += TRUE_SIZE_BONUS
+            mix -= MIRRORED_NEEDS * side
             mix[isnew < 0.25] = -9
             for _ in range(3):
                 _, v, _, (x, y) = cv2.minMaxLoc(mix)
                 if v < 0.5:
                     break
                 found.append((v, z, (int(x + xa), int(y + ya), w, h),
-                              [float(a[y, x]) for a in (fit, edge, isnew, colour)]))
+                              [float(a[y, x]) for a in (fit, edge, isnew, colour)], pics[side]))
                 mix[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = -9
         found.sort(key=lambda f: -f[0])
         best = []
@@ -603,17 +619,17 @@ class WhereAdded:
         inner = cv2.erode(m, np.ones((5, 5), np.uint8)) > 0
         n_new = float((changed > 0).sum())
         out = []
-        for r, (v, z, box, (fit, edge, isnew, colour)) in enumerate(best):
+        for r, (v, z, box, (fit, edge, isnew, colour), pic) in enumerate(best):
             rest = [o[0] for o in best[copies:]] if r < copies else [best[0][0]]
-            side = min(box[2:])
+            short = min(box[2:])
             out.append((box, [
-                fit, edge, isnew, colour, v - (max(rest) if rest else 0.5), v, log(side),
+                fit, edge, isnew, colour, v - (max(rest) if rest else 0.5), v, log(short),
                 log(float(m.sum()) * z * z), min(others, 3), float(g[inner].std()) / 50 if inner.any() else 0.0,
                 log(len(ents)), min(n_new / max(1, int((C_m > 0).sum())), 1),
                 min(max(log(n_new / max(1, self._pieces_size(img, ents) * scale * scale)), -2), 2),
                 float(col[0]) / 100, log(copies), min(len(best), 5) / 5, float(r < copies),
-                abs(log(z) - 0.1), log(side) * fit, fit * edge,
-                *_look(C_img, C_m, box, p, m), float(not compared)]))
+                abs(log(z) - 0.1), log(short) * fit, fit * edge,
+                *_look(C_img, C_m, box, *pic), float(not compared)]))
         return out
 
     def _not_compared(self, img, ents, C_img, C_m) -> dict:
@@ -631,8 +647,8 @@ class WhereAdded:
         """Spots the trained model is sure about, for a piece the rules found no spot for."""
         out, copies = [], max(1, e.count // e.times)
         for box, f in self._possible(C_img, C_m, changed, e, ents, scale, img, compared)[:copies]:
-            x = (np.array(f) - spot_model.MEAN) / spot_model.SPREAD
-            sure = 1 / (1 + np.exp(-(x @ spot_model.WEIGHTS[:-1] + spot_model.WEIGHTS[-1])))
+            x = model_input(f, spot_model.MEAN, spot_model.SPREAD)[0]
+            sure = 1 / (1 + np.exp(-(x @ spot_model.WEIGHTS)))
             if sure >= MIN_SURE and not any(_overlap(box, o) > 0.5 for o in taken):
                 out.append(box)
         return out

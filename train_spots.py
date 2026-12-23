@@ -4,7 +4,8 @@
 
 spot_examples.csv holds one line per possible spot: set, right (1) or wrong (0),
 weight, and the measurements from where_added.py (FEATURES). The model is a logistic
-regression, so it is just one weight per measurement, saved in spot_model.py.
+regression on the measurements and all pairs of them (model_input), so it is just a
+list of weights, saved in spot_model.py.
 Every set is also judged by a model trained without it; those are the numbers that
 count, because they show how it does on manuals it has never seen.
 """
@@ -16,7 +17,7 @@ import os
 
 import numpy as np
 
-from where_added import FEATURES
+from where_added import FEATURES, model_input
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -25,12 +26,12 @@ def sigmoid(v):
     return 1 / (1 + np.exp(-np.clip(v, -30, 30)))
 
 
-def fit(X, y, w, l2=3.0):
+def fit(X, y, w, l2=3.0, l2_pairs=30.0):
     """(mean, spread, weights with the constant last)."""
     mu, sd = X.mean(0), X.std(0) + 1e-6
-    A = np.c_[(X - mu) / sd, np.ones(len(X))]
-    b, D = np.zeros(A.shape[1]), np.eye(A.shape[1]) * l2
-    D[-1, -1] = 1e-6
+    A = model_input(X, mu, sd)
+    n = X.shape[1]
+    b, D = np.zeros(A.shape[1]), np.diag(np.r_[np.full(n, l2), np.full(A.shape[1] - n - 1, l2_pairs), 1e-6])
     for _ in range(30):
         p = sigmoid(A @ b)
         H = (A * (w * p * (1 - p))[:, None]).T @ A + D
@@ -40,7 +41,7 @@ def fit(X, y, w, l2=3.0):
 
 def judge(model, X):
     mu, sd, b = model
-    return sigmoid(np.c_[(X - mu) / sd, np.ones(len(X))] @ b)
+    return sigmoid(model_input(X, mu, sd) @ b)
 
 
 def main():
