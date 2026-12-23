@@ -158,19 +158,23 @@ It also does that on the whole drawing when the step can't be compared with an
 earlier one, for example because the model was turned.
 
 It's an estimate. Where the app is less sure, it shows a thinner yellow box that
-says **maybe here**: in a check by eye of 155 such spots, 87 were right, 19 wrong
-and 49 couldn't be judged. Below that it shows nothing. Tested on a sample of pages
-from twelve sets, about 53% of the parts-box pieces get a normal box (39 to 71%,
+says **maybe here**: a bit more than half of those are right. Below that it shows
+nothing. Tested on a sample of pages
+from twelve sets, about 50% of the parts-box pieces get a normal box (40 to 72%,
 depending on the set), and in checks by eye about 4 in 5 were in the right place.
 
-The model learned from 866 spots in the twelve sets, labelled right or wrong by
-eye. `spot_examples.csv` holds their measurements (no pictures), and
+The model learned from 1,099 spots in the twelve sets, labelled right or wrong by
+eye. Among other things, it compares the piece's picture with the drawing cell by
+cell (lines, shade and colour), so one part that doesn't match counts. `spot_examples.csv` holds their measurements (no pictures), and
 `train_spots.py` trains it again and tests it on sets left out of the training.
 
 Some manuals print a thin red outline around the new pieces, like the 76139
 Batmobile. The app notices that and uses the outlines instead, also when the
 view turned: there, clearly more pieces get a box, and about as many are
 right.
+
+The boxes are worked out in the background, usually in 1 to 2 seconds a page. The
+next pages with the piece are done ahead, so there's mostly no wait on those.
 
 Turn it off in Settings
 ("Show where a piece was added on the model"), or only the "maybe here" boxes.

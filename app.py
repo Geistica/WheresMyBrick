@@ -2034,7 +2034,10 @@ class App:
         else:
             self.index = idx
             idx.set_corrections(self.set_state.corrections if self.set_state else {})
-            self.where = where_added.WhereAdded([path for path, _ in self.books], idx.steps)
+            self.where = where_added.WhereAdded([path for path, _ in self.books], idx.steps,
+                                                self.settings.worker_count)
+            if self.settings.show_added:
+                self.where.warm_up()
             self._uses = idx.all_uses()
             self._build_page_parts()
             self._update_bookmark()
@@ -2833,20 +2836,35 @@ class App:
             if getattr(self, "_added_busy", None) != key:
                 self._added_busy = key
                 threading.Thread(target=w.page, args=key, daemon=True).start()
-                self.root.after(120, lambda: self._poll_added(key))
+                self.root.after(40, lambda: self._poll_added(key))
             return None
+        self._look_ahead(w)
         return w.cache[key]
+
+    def _look_ahead(self, w):
+        """Have the boxes ready for the pages that come next with the picked piece: the
+        two after this one and the one before."""
+        now = (self.query, self.page)
+        if getattr(self, "_ahead_for", None) == (w, now):
+            return                              # drawn again, e.g. zoomed
+        self._ahead_for = (w, now)
+        pages = sorted(self._query_entries)
+        later, before = [g for g in pages if g > self.page], [g for g in pages if g < self.page]
+        w.look_ahead([self.pages[g] for g in later[:2] + before[-1:]])
 
     def _poll_added(self, key):
         w = getattr(self, "where", None)
         if not w or getattr(self, "_added_busy", None) != key:
             return
         if key not in w.cache:
-            self.root.after(120, lambda: self._poll_added(key))
+            self.root.after(40, lambda: self._poll_added(key))
             return
         self._added_busy = None
-        if self.pages and self.pages[self.page] == key and (w.cache[key] or w.maybe[key]):
-            self.render()
+        if self.pages and self.pages[self.page] == key:
+            if w.cache[key] or w.maybe[key]:
+                self.render()
+            else:
+                self._look_ahead(w)
 
     def _draw_added(self, img: Image.Image, z: float) -> Image.Image:
         spots = self._spots()

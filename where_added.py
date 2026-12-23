@@ -8,7 +8,7 @@ looked for by its colour.
 
 When the view turned or too much changed at once, a small trained model looks for the
 pieces on the whole drawing. When it isn't sure, nothing is returned: no box is better
-than a wrong one. Tested on twelve sets: about 44% of the pieces get a box, and in
+than a wrong one. Tested on twelve sets: about 50% of the pieces get a box, and in
 samples checked by eye about 4 in 5 boxes were right.
 
 Some manuals print a thin red outline around the new pieces. Where a manual does that,
@@ -21,9 +21,11 @@ assumes a colour.
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import cv2
@@ -66,6 +68,18 @@ def _lab(img):
     return cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
 
 
+def _dist2(a, b, weight=(1, 1, 1)) -> np.ndarray:
+    """Squared colour distance per pixel. (Much faster than .sum(axis=2) over 3 values.)"""
+    d = (a - b) ** 2
+    if weight != (1, 1, 1):
+        d = d * np.float32(weight)
+    return d[..., 0] + d[..., 1] + d[..., 2]
+
+
+class _Stop(Exception):
+    """Another page is wanted more urgently."""
+
+
 def _fill_holes(m):
     f = m.copy()
     cv2.floodFill(f, np.zeros((m.shape[0] + 2, m.shape[1] + 2), np.uint8), (0, 0), 255)
@@ -75,7 +89,11 @@ def _fill_holes(m):
 # what the model judges a possible spot by, in the order of _possible()
 FEATURES = ("fit", "edge", "new", "colour", "margin", "mix", "side", "area", "others", "texture", "pieces",
             "changed", "change_fits", "light", "copies", "spots", "rank", "scale", "side_fit", "fit_edge",
-            "on_model", "shade", "tint", "lines", "ring", "not_compared")
+            "on_model", "shade", "tint", "lines", "ring", "not_compared",
+            # from _alike(), over the cells the piece covers: worst, quarter, middle, three quarters, best
+            "alike_0", "alike_25", "alike_50", "alike_75", "alike_100", "shade_50", "shade_75", "shade_100",
+            "tint_25", "tint_50", "tint_75", "tint_100", "alike", "edge_drawn", "edge_weakest",
+            "around_l", "around_a", "around_b", "alike_mean", "shade_diff", "filled")
 
 
 def model_input(X, mean, spread) -> np.ndarray:
@@ -101,6 +119,51 @@ def _look(C_img, C_m, box, p, m) -> list:
     strong = cv2.dilate(_edges(there), np.ones((3, 3), np.uint8)) > 60
     return [float(model[k].mean()), min(abs(float(a[0] - b[0])) / 30, 3),
             min(float(np.hypot(*(a[1:] - b[1:]))) / 20, 3), lines, float(strong[ring].mean())]
+
+
+SIDE, CELLS = 48, 6            # _alike() compares pictures of this size, in 6 x 6 cells
+
+
+def _per_cell(a: np.ndarray) -> np.ndarray:
+    n = SIDE // CELLS
+    return a.reshape(CELLS, n, CELLS, n, *a.shape[2:]).sum((1, 3))
+
+
+def _directions(img: np.ndarray, k: np.ndarray) -> tuple:
+    """(how much line there is in each of 8 directions, per cell; line strength)"""
+    g = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 1)
+    x, y = cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)
+    m, a = np.hypot(x, y), ((np.arctan2(y, x) % np.pi) / np.pi * 8).astype(int) % 8
+    return np.dstack([_per_cell(m * k * (a == d)) for d in range(8)]), m
+
+
+def _alike(p, m, there) -> list:
+    """Does the drawing show the piece's picture p (mask m)? Compared cell by cell, so
+    that one part that doesn't match shows, even when most of it does."""
+    p, there = (cv2.resize(i, (SIDE, SIDE), interpolation=cv2.INTER_AREA) for i in (p, there))
+    k = (cv2.resize(m, (SIDE, SIDE), interpolation=cv2.INTER_NEAREST) > 0).astype(np.float32)
+    n = _per_cell(k)
+    share = n / (SIDE // CELLS) ** 2
+    on = share > 0.4
+    if on.sum() < 3:
+        on = share >= np.sort(share.ravel())[-3]
+    near = cv2.dilate(k, np.ones((5, 5), np.uint8))
+    (a, _), (b, strong) = _directions(p, near), _directions(there, near)
+    alike = (a * b).sum(2) / (np.linalg.norm(a, axis=2) * np.linalg.norm(b, axis=2) + 200)
+    la, lb = _lab(p), _lab(there)
+    d = _per_cell((lb - la) * k[..., None]) / np.maximum(n, 1)[..., None]
+    diff = float(np.median(d[..., 0][on]))
+    shade, tint = np.abs(d[..., 0] - diff), np.hypot(d[..., 1], d[..., 2])
+    # the piece's edge should be a line, and what's around it something else
+    edge = strong[cv2.dilate(k, np.ones((3, 3), np.uint8)) > cv2.erode(np.pad(k, 1), np.ones((3, 3), np.uint8))[1:-1, 1:-1]]
+    ring = cv2.dilate(k, np.ones((7, 7), np.uint8)) > k
+    around = np.abs(lb[ring].mean(0) - lb[k > 0].mean(0)) / 20 if ring.any() else np.zeros(3)
+    return [float(v) for v in (
+        *np.quantile(alike[on], (0, .25, .5, .75, 1)), *np.quantile(shade[on], (.5, .75, 1)),
+        *np.quantile(tint[on], (.25, .5, .75, 1)),
+        (a * b).sum() / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-3),
+        (edge > 40).mean() if len(edge) else 0, np.quantile(edge, .25) / 50 if len(edge) else 0, *around,
+        (alike * share)[on].sum() / share[on].sum(), diff / 30, k.mean())]
 
 
 def _edges(img: np.ndarray) -> np.ndarray:
@@ -138,7 +201,7 @@ def _panels(lab: np.ndarray) -> list:
     """Parts boxes and sub-build callouts: flat areas with straight, upright sides.
     (The model is drawn at an angle, so its faces never look like that.)
     Returns [(box, colour)]."""
-    lab = lab[::2, ::2]                              # half size is plenty
+    lab = np.ascontiguousarray(lab[::2, ::2])        # half size is plenty
     H, W = lab.shape[:2]
     small = lab[::2, ::2].reshape(-1, 3)
     q = (small / 6).astype(np.int32)
@@ -146,11 +209,15 @@ def _panels(lab: np.ndarray) -> list:
     vals, counts = np.unique(keys, return_counts=True)
     out, seen = [], []
     for v in vals[np.argsort(-counts)][:30]:
-        col = np.median(small[keys == v], axis=0)
-        if (keys == v).mean() < 0.003 or any(np.abs(col - c).max() < 4 for c in seen):
+        here = keys == v
+        if here.mean() < 0.003:
+            break                                    # the rest is rarer still
+        col = np.median(small[here], axis=0)
+        if any(np.abs(col - c).max() < 4 for c in seen):
             continue
         seen.append(col)
-        sel = (np.abs(lab - col).max(axis=2) < 7).astype(np.uint8)
+        # less than 7 apart in every channel (Lab values are whole, a median can end in .5)
+        sel = cv2.inRange(lab, *(tuple(float(c) + s for c in col) for s in (-6.5, 6.5))) & 1
         # drop thin lines: a callout's pointer has the callout's colour
         sel = cv2.morphologyEx(sel, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         n, comp, st, _ = cv2.connectedComponentsWithStats(sel, connectivity=4)
@@ -204,7 +271,7 @@ def _model_mask(img: np.ndarray, page: pymupdf.Page, entries, lab, bg, panels) -
     or sub-build callouts). Colours differ per manual, so they are measured."""
     g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(cv2.GaussianBlur(g, (3, 3), 0), 60, 140) > 0
-    m = ((np.sqrt(((lab - bg) ** 2).sum(2)) > 34) | edges).astype(np.uint8) * 255
+    m = ((np.sqrt(_dist2(lab, bg)) > 34) | edges).astype(np.uint8) * 255
     for x, y, w, h in panels:
         m[max(0, y - 6):y + h + 6, max(0, x - 6):x + w + 6] = 0
     for e in entries:            # the parts box pictures themselves, in any case
@@ -266,10 +333,14 @@ class WhereAdded:
     """Estimates, per page, where each parts-box entry's piece went on the model.
     Thread-safe; opens its own copies of the PDFs."""
 
-    def __init__(self, paths: list[str], entries):
+    def __init__(self, paths: list[str], entries, threads: int = 0):
         self.paths = paths
         self._docs = {}
         self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max(1, min(4, threads or (os.cpu_count() or 2) - 1)))
+        self._wanted = None               # the page asked for last, while it waits
+        self._working = None              # the page being worked on
+        self._ahead = 0                   # counts look_ahead() calls: only the latest goes on
         self._pages = {}                  # (book, page) -> (img, mask, numbers)
         self._turns = {}                  # (book, page) -> "turn the model" signs (px)
         self._outlines = {}               # (book, page) -> areas in printed outlines
@@ -339,10 +410,10 @@ class WhereAdded:
             self._turns[key] = [p for p in panels if _is_turn_icon(img, p)]
             if self._prints_outlines(book):
                 self._outlines[key] = _outlined(_red_lines(img, panels))
-                if len(self._outlines) > 8:
-                    self._outlines.pop(next(iter(self._outlines)))
             if len(self._pages) > 12:          # keep memory small
-                self._pages.pop(next(iter(self._pages)))
+                old = next(iter(self._pages))
+                self._pages.pop(old)
+                self._outlines.pop(old, None)     # always together with its page
         return self._pages[key]
 
     def _prints_outlines(self, book) -> bool:
@@ -474,9 +545,9 @@ class WhereAdded:
         for oy in (-2, 0, 2):                 # tolerate a little misalignment
             for ox in (-2, 0, 2):
                 sh = np.roll(np.roll(b, oy, 0), ox, 1)
-                d = np.sqrt(((a - sh) ** 2 * np.float32([0.6, 1, 1])).sum(2))
+                d = _dist2(a, sh, (0.6, 1, 1))
                 best = d if best is None else np.minimum(best, d)
-        new = ((best > 28) & (support > 0)).astype(np.uint8) * 255
+        new = ((np.sqrt(best) > 28) & (support > 0)).astype(np.uint8) * 255
         new = cv2.morphologyEx(new, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         new = cv2.morphologyEx(new, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
         n, lab, st, _ = cv2.connectedComponentsWithStats(new)
@@ -577,16 +648,19 @@ class WhereAdded:
         w3, copies = np.float32([1.8, 1, 1]), max(1, e.count // e.times)
         (ya, xa), (yb, xb) = np.maximum(on.min(0) - 14, 0), on.max(0) + 14
         win = C_img[ya:yb, xa:xb]
-        near = lambda im: (np.sqrt((((_lab(im) - col) / w3) ** 2).sum(2)) < COLOUR_TOL).astype(np.float32)
+        def near(im):
+            d = ((_lab(im) - col) / w3) ** 2
+            return (np.sqrt(d[..., 0] + d[..., 1] + d[..., 2]) < COLOUR_TOL).astype(np.float32)
         new, same_col = (changed[ya:yb, xa:xb] > 0).astype(np.float32), near(win)
         edges, winf = _edges(win), win.astype(np.float32)
-        found = []
-        for z, side in [(z, s) for z in sorted({*SCALES, *TRUE_SIZE}) for s in (0, 1)]:
+
+        def search(z, side):
+            found = []
             t = cv2.resize(pics[side][0], None, fx=z, fy=z)
             k = cv2.resize(pics[side][1], (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST).astype(np.float32)
             h, w = k.shape
             if h >= win.shape[0] or w >= win.shape[1] or min(h, w) < 8:
-                continue
+                return found
             size = k.sum()
             fit = cv2.matchTemplate(winf, t.astype(np.float32), cv2.TM_CCOEFF_NORMED, mask=np.dstack([k] * 3))
             edge = cv2.matchTemplate(edges, _edges(t), cv2.TM_CCOEFF_NORMED, mask=k)
@@ -607,6 +681,9 @@ class WhereAdded:
                 found.append((v, z, (int(x + xa), int(y + ya), w, h),
                               [float(a[y, x]) for a in (fit, edge, isnew, colour)], pics[side]))
                 mix[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = -9
+            return found
+        tries = [(z, s) for z in sorted({*SCALES, *TRUE_SIZE}) for s in (0, 1)]
+        found = [f for fs in self._pool.map(lambda t: search(*t), tries) for f in fs]
         found.sort(key=lambda f: -f[0])
         best = []
         for f in found:
@@ -632,7 +709,8 @@ class WhereAdded:
                 min(max(log(n_new / max(1, self._pieces_size(img, ents) * scale * scale)), -2), 2),
                 float(col[0]) / 100, log(copies), min(len(best), 5) / 5, float(r < copies),
                 abs(log(z) - 0.1), log(short) * fit, fit * edge,
-                *_look(C_img, C_m, box, *pic), float(not compared)]))
+                *_look(C_img, C_m, box, *pic), float(not compared),
+                *_alike(*pic, C_img[box[1]:box[1] + box[3], box[0]:box[0] + box[2]])]))
         return out
 
     def _not_compared(self, img, ents, C_img, C_m) -> dict:
@@ -649,6 +727,7 @@ class WhereAdded:
     def _learned(self, C_img, C_m, changed, e, ents, scale, img, taken, compared=True) -> list:
         """Spots the trained model is sure about, for a piece the rules found no spot for.
         If it's less sure about its first guess, that goes to self._unsure."""
+        self._check()
         out, copies = [], max(1, e.count // e.times)
         for k, (box, f) in enumerate(self._possible(C_img, C_m, changed, e, ents, scale, img, compared)[:copies]):
             x = model_input(f, spot_model.MEAN, spot_model.SPREAD)[0]
@@ -732,14 +811,56 @@ class WhereAdded:
         """{id(entry): [(x0, y0, x1, y1) in PDF points]} for the entries on a page
         whose spot on the model could be found. Cached. self.maybe has the same for
         less sure spots of entries without a sure one."""
+        self._wanted = (book, i)
+        return self._work_out(book, i)
+
+    def look_ahead(self, keys):
+        """Work out these pages in the background, unless page() or another look_ahead()
+        is called: they're the ones probably needed next."""
+        self._ahead += 1
+        me, keys = self._ahead, [k for k in keys if k not in self.cache]
+
+        def run():
+            for key in keys:
+                if self._ahead != me or self._wanted:
+                    return
+                self._work_out(*key)
+        if keys:
+            threading.Thread(target=run, daemon=True).start()
+
+    def warm_up(self):
+        """Read what is needed once per book (in the background), so that the first page
+        doesn't have to wait for it."""
+        def run():
+            for book in sorted({b for b, _ in self._by_page}):
+                for read in (self._step_sizes, self._prints_outlines):
+                    with self._lock:
+                        try:
+                            read(book)
+                        except Exception:       # page() will run into it, too, and cope
+                            return
+        threading.Thread(target=run, daemon=True).start()
+
+    def _check(self):
+        """Stops the work on a page when another one was asked for meanwhile."""
+        if self._wanted not in (None, self._working):
+            raise _Stop
+
+    def _work_out(self, book, i) -> dict:
         key = (book, i)
         with self._lock:
+            self._working = key
+            if self._wanted == key:
+                self._wanted = None
             if key in self.cache:
                 return self.cache[key]
             out, maybe = {}, {}
             try:
                 if self._by_page.get(key):
+                    self._check()
                     out, maybe = self._compute(book, i)
+            except _Stop:
+                return {}               # not cached: it's worked out when it's shown again
             except Exception:           # an estimate: never break the app over it
                 out, maybe = {}, {}
             self.maybe[key] = maybe     # first: whoever finds the page in cache may read both
@@ -752,6 +873,7 @@ class WhereAdded:
         pieces: size of the step's pieces in their parts box, in pixels."""
         page = i
         for back in range(1, LOOK_BACK + 1):
+            self._check()
             k = n - back
             page = next((j for j in range(page, max(-1, page - 13), -1)
                          if any(x == k for x, _ in self._steps_on(book, j))), None)
