@@ -8,7 +8,7 @@ looked for by its colour.
 
 When the view turned or too much changed at once, a small trained model looks for the
 pieces on the whole drawing. When it isn't sure, nothing is returned: no box is better
-than a wrong one. Tested on twelve sets: about 59% of the pieces get a box, and in
+than a wrong one. Tested on twelve sets: about 70% of the pieces get a box, and in
 samples checked by eye about 4 in 5 boxes were right.
 
 Some manuals print a thin red outline around the new pieces. Where a manual does that,
@@ -42,6 +42,7 @@ MIN_NCC = 0.88                # previous picture must line up at least this well
 MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
 MIN_SURE = 0.75               # how sure the trained model must be to show a spot
 MIN_MAYBE = 0.35              # and to offer it as "maybe here"
+SAME_SIZE = 0.4               # boxes of two pieces only rule each other out if about this similar in size
 MIN_SURE_SUB, MIN_MAYBE_SUB = 0.98, 0.9    # the same in sub-steps: several drawings, more false hits
 SCALES = (0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.45, 1.6)    # model compared with the parts box
 TRUE_SIZE = (1.5, 1.55, 1.6)  # most manuals draw the model this much bigger than the parts box:
@@ -177,6 +178,13 @@ def _overlap(a, b) -> float:
     w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
     h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
     return max(0, w) * max(0, h) / max(1, min(a[2] * a[3], b[2] * b[3]))
+
+
+def _same_spot(a, b) -> bool:
+    """Do two (x, y, w, h) boxes claim the same place? Not if one is much smaller: small
+    pieces often sit on a bigger one from the same step."""
+    small, big = sorted((a[2] * a[3], b[2] * b[3]))
+    return _overlap(a, b) > 0.5 and small > SAME_SIZE * big
 
 
 def _layout(lab: np.ndarray) -> tuple:
@@ -795,10 +803,12 @@ class WhereAdded:
         """Spots the trained model is sure about, for a piece the rules found no spot for.
         If it's less sure about its first guess, that goes to self._unsure."""
         out, copies = [], max(1, e.count // e.times)
-        for k, (box, sure) in enumerate(self._judged(C_img, C_m, changed, e, ents, scale, img, compared)[:copies]):
-            if sure < MIN_MAYBE or any(_overlap(box, o) > 0.5 for o in taken):
+        for k, (box, sure) in enumerate(self._judged(C_img, C_m, changed, e, ents, scale, img, compared)):
+            if sure < MIN_MAYBE or any(_same_spot(box, o) for o in taken) or any(_overlap(box, o) > 0.5 for o in out):
                 continue
-            if sure >= MIN_SURE:
+            if sure >= MIN_SURE:        # the next guesses count, too, if a better one is taken
+                if len(out) == copies:
+                    break
                 out.append(box)
             elif k == 0:                # only first guesses were checked to be right often enough
                 self._unsure[id(e)] = [box]

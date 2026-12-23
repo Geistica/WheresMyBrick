@@ -157,6 +157,8 @@ about how a piece looks when it's placed a quarter turn from the parts box.
 It also does that on the whole drawing when the step can't be compared with an
 earlier one, for example because the model was turned. And if a step adds a single
 piece and the model is sure about another spot than the rules, it overrules them.
+If its best spot is already taken by another piece of about the same size, its next
+best one counts.
 
 Some steps list all their parts at the big number, but only have drawings for
 their sub-steps 1, 2, 3... There, each piece is looked for in all of the small
@@ -165,7 +167,7 @@ drawings, and the model has to be surer to show a box.
 It's an estimate. Where the app is less sure, it shows a thinner yellow box that
 says **maybe here**: a bit more than half of those are right. Below that it shows
 nothing. Tested on a sample of pages
-from twelve sets, about 59% of the parts-box pieces get a normal box (45 to 70%,
+from twelve sets, about 70% of the parts-box pieces get a normal box (59 to 89%,
 depending on the set), and in checks by eye about 4 in 5 were in the right place.
 
 The model learned from 1,099 spots in the twelve sets, labelled right or wrong by

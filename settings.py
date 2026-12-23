@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field, fields
 
 APP_NAME = "Where's My Brick?"
 APP_ID = "WheresMyBrick"
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 REPO_URL = "https://github.com/Geistica/WheresMyBrick"
 
 FROZEN = getattr(sys, "frozen", False)
