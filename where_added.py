@@ -37,10 +37,12 @@ try:
 except ImportError:                  # not trained yet
     spot_model = None
 
+NET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spot_net.onnx")   # image network, see README
+
 Z = 1.5                       # render zoom, pixels per PDF point
 MIN_NCC = 0.88                # previous picture must line up at least this well
 MIN_SHAPE = 0.35              # how well a piece's picture must fit its spot, if others have its colour
-MIN_SURE = 0.7                # how sure the trained model must be to show a spot
+MIN_SURE = 0.67               # how sure the trained models must be to show a spot
 MIN_MAYBE = 0.35              # and to offer it as "maybe here"
 SAME_SIZE = 0.4               # boxes of two pieces only rule each other out if about this similar in size
 MIN_SURE_SUB, MIN_MAYBE_SUB = 0.98, 0.9    # the same in sub-steps: several drawings, more false hits
@@ -352,6 +354,19 @@ def _outlined(lines: np.ndarray) -> tuple:
     return closed, openn & (1 - closed)
 
 
+def _net_input(C_img, box, p, m) -> np.ndarray:
+    """What the image network looks at: the piece's picture, its mask, what is drawn in
+    the box, and the same with a quarter of the box around it (SIDE x SIDE x 10)."""
+    x, y, w, h = box
+    mx, my, (H, W) = w // 4, h // 4, C_img.shape[:2]
+    y0, y1, x0, x1 = y - my, y + h + my, x - mx, x + w + mx
+    wide = cv2.copyMakeBorder(C_img[max(0, y0):y1, max(0, x0):x1], max(0, -y0), max(0, y1 - H),
+                              max(0, -x0), max(0, x1 - W), cv2.BORDER_REPLICATE)
+    small = lambda a: cv2.resize(a, (SIDE, SIDE), interpolation=cv2.INTER_AREA)
+    mask = cv2.resize(m, (SIDE, SIDE), interpolation=cv2.INTER_NEAREST) > 0
+    return np.dstack([small(p), mask.astype(np.uint8) * 255, small(C_img[y:y + h, x:x + w]), small(wide)])
+
+
 class WhereAdded:
     """Estimates, per page, where each parts-box entry's piece went on the model.
     Thread-safe; opens its own copies of the PDFs."""
@@ -375,6 +390,7 @@ class WhereAdded:
             self._by_page.setdefault((e.book, e.page), []).append(e)
         self.cache = {}                   # (book, page) -> {id(entry): [boxes in pt]}
         self.maybe = {}                   # the same for spots the model isn't sure about
+        self._net = None                  # the image network, once it's needed (False: there is none)
         self._unsure = {}                 # those of the step being worked on, in its picture
 
     # ------------------------------------------------------------ pages
@@ -662,7 +678,8 @@ class WhereAdded:
         return p[y:y + h, x:x + w], (comp[y:y + h, x:x + w] == c).astype(np.uint8)
 
     def _possible(self, C_img, C_m, changed, e, ents, scale, img, compared=True) -> list:
-        """Possible spots of a piece, best first: [(box in C_img, measurements)]. Its own
+        """Possible spots of a piece, best first: [(box in C_img, measurements, pictures
+        for the image network)]. Its own
         picture is slid over the changed area at every likely size, as it is and mirrored:
         that's about how a piece looks when it's placed a quarter turn from there."""
         cut, (col, area, _) = self._cutout(img, e), self._piece(img, e)
@@ -736,7 +753,8 @@ class WhereAdded:
                 float(col[0]) / 100, log(copies), min(len(best), 5) / 5, float(r < copies),
                 abs(log(z) - 0.1), log(short) * fit, fit * edge,
                 *_look(C_img, C_m, box, *pic), float(not compared),
-                *_alike(*pic, C_img[box[1]:box[1] + box[3], box[0]:box[0] + box[2]])]))
+                *_alike(*pic, C_img[box[1]:box[1] + box[3], box[0]:box[0] + box[2]])],
+                _net_input(C_img, box, *pic)))
         return out
 
     def _not_compared(self, img, ents, C_img, C_m) -> dict:
@@ -753,8 +771,31 @@ class WhereAdded:
     def _judged(self, C_img, C_m, changed, e, ents, scale, img, compared=True) -> list:
         """_possible() spots with how sure the trained model is: [(box, 0 to 1)]."""
         self._check()
-        return [(box, float(1 / (1 + np.exp(-(model_input(f, spot_model.MEAN, spot_model.SPREAD)[0] @ spot_model.WEIGHTS)))))
-                for box, f in self._possible(C_img, C_m, changed, e, ents, scale, img, compared)]
+        spots = self._possible(C_img, C_m, changed, e, ents, scale, img, compared)
+        if not spots:
+            return []
+        score = model_input([f for _, f, _ in spots], spot_model.MEAN, spot_model.SPREAD) @ spot_model.WEIGHTS
+        seen = self._seen([pics for _, _, pics in spots])
+        if seen is not None:            # the two judge by different things: together they're right more often
+            score = (np.clip(score, -9, 9) + seen) / 2
+        return [(box, float(1 / (1 + np.exp(-v)))) for (box, _, _), v in zip(spots, score)]
+
+    def _seen(self, pics) -> Optional[np.ndarray]:
+        """What the image network thinks of possible spots (over 0: right), or None without one."""
+        if self._net is None:
+            try:
+                with open(NET_FILE, "rb") as fh:
+                    self._net = cv2.dnn.readNetFromONNX(np.frombuffer(fh.read(), np.uint8))
+            except (OSError, cv2.error):
+                self._net = False
+        if not self._net:
+            return None
+        x = np.stack(pics).transpose(0, 3, 1, 2).astype(np.float32) / 255
+        out = []
+        for a in x:                     # as it is and mirrored
+            self._net.setInput(np.stack([a, a[:, :, ::-1]]))
+            out.append(float(self._net.forward().mean()))
+        return np.array(out)
 
     def _sub_steps(self, book, i, nums) -> Optional[tuple]:
         """(step, its sub-steps) if the page has one step with all the parts above its big

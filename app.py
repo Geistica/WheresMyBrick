@@ -241,7 +241,8 @@ class ResultList(ttk.Frame):
 
 
 MINIFIG_RE = re.compile(r"\b(Minifig|Torso|Legs|Hips|Hair|Headgear|Helmet|Neckwear|Cape|Weapon|Lightsaber|"
-                        r"Arm Mechanical|Leg Mechanical|Head Special)\b", re.I)
+                        r"Arm Mechanical|Leg Mechanical|Head Special|Head Wrap|Hat|Hood|Hipwear|Minidoll|Skeleton|"
+                        r"Equipment|Messenger Pouch|Sports)\b", re.I)
 
 
 class PartsGrid(tk.Frame):
@@ -436,7 +437,8 @@ class PartsGrid(tk.Frame):
             if info["missing"]:
                 state, colour = f"{info['missing']} missing", "WARN"
             elif not info["found"]:
-                state, colour = ("Minifig part, shown built" if info["minifig"]
+                state, colour = ("Tool, not used in steps" if "Separator" in info["name"]
+                                 else "Minifig part, shown built" if info["minifig"]
                                  else "Not found in steps"), "MUTED"
             elif info["todo"] is not None:
                 state, colour = (f"{info['todo']} still to come", "ACCENT") if info["todo"] else ("All built", "MUTED")
@@ -3082,8 +3084,10 @@ class App:
         elif sure > pe.count:
             text = ("That's more than the parts list says, so some may be look-alikes. "
                     "Right-click a wrong one to correct it.")
+        elif sure == 0 and "Separator" in self.name_of(pe.element_id):
+            text = "This is a tool for taking bricks apart. No step uses it."
         elif sure == 0 and MINIFIG_RE.search(self.name_of(pe.element_id)):
-            text = ("This is a minifigure part. Manuals usually show minifigures already built, "
+            text = ("This is a minifigure part or accessory. Manuals usually show minifigures already built, "
                     "without a parts box, so it can't be found in the steps.")
         else:
             text = "Some pieces weren't recognised; they may be drawn from another angle."
@@ -3268,6 +3272,7 @@ def selftest(out_path, pdfs):
         pages = sorted({(e.book, e.page) for e in idx.steps})[:15]
         report["where_added"] = {"pages": len(pages), "pieces_placed": sum(len(wa.page(*bp)) for bp in pages),
                                  "maybe": sum(len(wa.maybe[bp]) for bp in pages),
+                                 "image_network": bool(wa._net),
                                  "seconds": round(time.time() - t, 1)}
         j = next((k for k, pe in enumerate(idx.plist) if idx.uses(k)), None)
         if j is not None:

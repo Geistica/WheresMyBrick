@@ -192,6 +192,8 @@ def badge_similarity(a, b) -> float:
 # the "Nx" made it so large that only a part's dark outline counted as the part,
 # and its colour got lost (42115: 199 -> 218 of 292 parts exact; 9515: 178 -> 183).
 TOL_MAX = 85.0
+REACH = 230                   # search window above and beside a label, in pt
+FAR_REACH = 520               # the same for long pieces
 
 
 FRAME = 6                     # px: the parts box outline with its soft edge
@@ -214,9 +216,10 @@ def _count_labels(words) -> list:
     Some PDFs store a label twice at the same place, or as two words ("4", "x")."""
     out = []
     for n, w in enumerate(words):
-        if w[4] == "x" and n and re.fullmatch(r"\d{1,3}", words[n - 1][4]):
-            v = words[n - 1]
-            if abs(v[1] - w[1]) < 1 and abs(w[0] - v[2]) < 2:
+        if w[4] == "x":              # (the number may come anywhere in the list)
+            v = next((v for v in words if re.fullmatch(r"\d{1,3}", v[4]) and abs(v[1] - w[1]) < 1
+                      and abs(w[0] - v[2]) < 2), None)
+            if v:
                 w = (v[0], v[1], w[2], w[3], v[4] + "x") + tuple(w[5:])
         if COUNT_RE.match(w[4]) and not any(
                 o[4] == w[4] and abs(o[0] - w[0]) < 1.5 and abs(o[1] - w[1]) < 1.5 for _, o in out):
@@ -283,9 +286,10 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
     # Every label proposes the pictures it could belong to; afterwards each picture
     # goes to at most one label, closest pair first (two labels side by side must
     # not both claim the same part).
-    def propose(idx, w, close, edges) -> list:
+    def propose(idx, w, close, edges, reach=REACH) -> list:
         """[(distance, label no., picture key, build args)] for one label.
-        close: gaps up to about this many px inside a part are bridged."""
+        close: gaps up to about this many px inside a part are bridged.
+        reach: how far (pt) above and beside the label the picture may go."""
         proposals = []
         lx0, ly0, lx1, ly1 = w[0] * k, w[1] * k, w[2] * k, w[3] * k
         # background = colour around the label, text pixels excluded
@@ -296,12 +300,16 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
         if len(bgpx) < 5:
             return []
         bg = np.median(bgpx, axis=0)
-        bg_spread = float(np.percentile(np.abs(bgpx.astype(np.int16) - bg).max(axis=1), 90))
+        off = np.abs(bgpx.astype(np.int16) - bg).max(axis=1)
+        # How uneven the background is. The part itself often reaches into this patch, so
+        # the 90% value alone would call a flat background uneven, and the inside of
+        # white and see-through parts would be taken for background.
+        bg_spread = min(float(np.percentile(off, 90)), 3 * float(np.median(off)) + 3)
         tol = min(max(26.0, bg_spread * 2 + 10), TOL_MAX)
 
         # search window above the label
-        wx0, wx1 = int(max(lx0 - 45 * k, 0)), int(min(lx0 + 230 * k, W))
-        wy0, wy1 = int(max(ly0 - 230 * k, 0)), int(min(ly0 + 1, H))
+        wx0, wx1 = int(max(lx0 - 45 * k, 0)), int(min(lx0 + reach * k, W))
+        wy0, wy1 = int(max(ly0 - reach * k, 0)), int(min(ly0 + 1, H))
         win = img[wy0:wy1, wx0:wx1].astype(np.int16)
         fg = (np.abs(win - bg).max(axis=2) > tol).astype(np.uint8) * 255
         # Parts have dark outlines: strong edges count too. This keeps light parts
@@ -391,6 +399,12 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
                      [key for idx, (key, _) in got.items() if idx not in again])
         if len(new) > len(again) - len(lost) and all(idx in new for idx in again if idx in got):
             got.update(new)
+
+    # Long plates, axles and hoses don't fit in the usual search window
+    for close in (5, 1):
+        lost = [(idx, w) for idx, w in labels if idx not in got]
+        got.update(assign([q for idx, w in lost for q in propose(idx, w, close, True, FAR_REACH)],
+                          [key for key, _ in got.values()]))
 
     previews = _bag_previews(img, words, labels, k)
     out = []
@@ -508,7 +522,7 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
-CACHE_VERSION = 18
+CACHE_VERSION = 21
 
 
 W_BADGE = 1.0                 # axle length badges: same number +, other number -
@@ -1042,6 +1056,59 @@ def find_models(steps, plist, cands, numbers: list) -> list:
     return cuts if len(cuts) > 1 and single - cost > 0.2 * have else []
 
 
+SWAP_GAP = 0.35                # a runner-up this close may win if both quantities then fit,
+SWAP_COLOUR = 16.0             # unless its colour is this much further off
+SWAP_SHAPE = 0.12              # or its shape fits this much worse
+SWAP_POOR = -0.2               # nothing fits this picture: leave it
+
+
+def _swap_by_count(steps, plist, cands, ranked) -> None:
+    """One part has too many pieces and a similar one too few: move the pieces that make
+    the first exactly right, if the second then doesn't get too many."""
+    feats: dict = {}
+
+    def feat(e):
+        return feats.setdefault(id(e), Feat(e))
+
+    def looks_wrong(i, a, j) -> bool:
+        old, new = (similarity(feat(steps[i]), feat(plist[p])) for p in (a, j))
+        return new["cdist"] > old["cdist"] + SWAP_COLOUR or new["ncc"] < old["ncc"] - SWAP_SHAPE
+    have: dict = {}
+    for g, r in ranked:
+        if r:
+            have[r[0][1]] = have.get(r[0][1], 0) + sum(steps[i].count for i in g)
+    moves = []
+    for k, (g, r) in enumerate(ranked):
+        if not r or r[0][0] < SWAP_POOR or have[r[0][1]] <= plist[r[0][1]].count:
+            continue
+        for part in ([g] if len(g) == 1 else [g] + [[i] for i in g]):
+            n = sum(steps[i].count for i in part)
+            if have[r[0][1]] - n != plist[r[0][1]].count:
+                continue
+            best: dict = {}
+            for i in part:
+                for sc, j in cands[i]:
+                    best.setdefault(j, []).append(cands[i][0][0] - sc)
+            for j, gaps in best.items():
+                if j != r[0][1] and len(gaps) == len(part) and max(gaps) < SWAP_GAP \
+                        and have.get(j, 0) + n <= plist[j].count:
+                    exact = have.get(j, 0) + n == plist[j].count
+                    moves.append((not exact, float(np.mean(gaps)), k, j, part, n))
+    for not_exact, _, k, j, part, n in sorted(moves, key=lambda m: m[:4]):
+        g, r = ranked[k]
+        a = r[0][1] if r else None
+        if a is None or not set(part) <= set(g) or have[a] - n != plist[a].count or have.get(j, 0) + n > plist[j].count:
+            continue
+        if any(looks_wrong(i, a, j) for i in part):
+            continue
+        have[a] -= n
+        have[j] = have.get(j, 0) + n
+        top = r[0][0]
+        moved = [(top, j)] + [(min(sc, top - CHECK_GAP), q) for sc, q in r if q != j]
+        ranked[k] = ([i for i in g if i not in part], r)
+        ranked.append((part, moved))
+
+
 def resolve_lookalikes(steps, plist, cands, groups, duels, models=()) -> tuple:
     """(new candidates per step entry, from its group, the duels and the quantities;
     the entries that turned out not to belong to their group)."""
@@ -1093,6 +1160,8 @@ def resolve_lookalikes(steps, plist, cands, groups, duels, models=()) -> tuple:
             j = fit[0]
             use(j, k)
             ranked[k] = (g, [(top, j)] + sorted(((min(sc, top - CHECK_GAP), q) for sc, q in r if q != j), reverse=True))
+    if len(models) < 2:
+        _swap_by_count(steps, plist, cands, ranked)
     out = [[] for _ in steps]
     for g, r in ranked:
         poor = r and r[0][0] < MIN_SURE
@@ -1135,8 +1204,10 @@ def _page_marks(page_words) -> tuple:
     return sorted(nums), sorted(labels)
 
 
-def find_steps(marks: dict, book: int) -> list:
-    """The numbered steps of a book in building order: [(page, number mark)]."""
+def find_steps(marks: dict, book: int, others: bool = False) -> list:
+    """The numbered steps of a book in building order: [(page, number mark)].
+    others: instead, a list of them for every other size of number that counts up.
+    Older manuals number the steps of a sub-model in smaller figures."""
     pages = sorted(q for b, q in marks if b == book)
     # the step numbers: the size of number that counts up most steadily
     seen: dict = {}
@@ -1147,7 +1218,9 @@ def find_steps(marks: dict, book: int) -> list:
     size = max(runs, key=lambda h: (runs[h], h)) if runs else None
     if not size or not runs[size]:
         return []
-    return [(q, n) for q in pages for n in marks[(book, q)][0] if abs(n[1] - size) <= 1.5]
+    sizes = [h for h in runs if runs[h] >= 3 and abs(h - size) > 1.5] if others else [size]
+    found = [[(q, n) for q in pages for n in marks[(book, q)][0] if abs(n[1] - s) <= 1.5] for s in sizes]
+    return found if others else found[0]
 
 
 def find_submodels(entries, marks: dict) -> list:
@@ -1161,50 +1234,134 @@ def find_submodels(entries, marks: dict) -> list:
         if not heights:
             continue
         usual = float(np.median(heights))
-        # steps in building order, each with the entries of its parts box
-        steps = [(q, n, []) for q, n in find_steps(marks, book)]
-        for i, e in enumerate(entries):
-            if e.book != book:
-                continue
-            near = [(np.hypot(e.box[0] - n[2], e.box[3] - n[3]), k) for k, (q, n, _) in enumerate(steps)
-                    if q == e.page and e.box[3] <= n[3] + 5]
-            if near:
-                steps[min(near)[1]][2].append(i)
-        for q in pages:
-            for times, h, x0, y0, x1, y1 in marks[(book, q)][1]:
-                if h < END_MARK * usual or times < 2:
+        done = set()
+        numbers = [(q, n) for q in pages for n in marks[(book, q)][0]]
+        for small, found in enumerate([find_steps(marks, book), *find_steps(marks, book, others=True)]):
+            # steps in building order, each with the entries of its parts box
+            steps = [(q, n, []) for q, n in found]
+            for i, e in enumerate(entries):
+                if e.book != book:
                     continue
-                before = [k for k, (p, n, _) in enumerate(steps) if p == q and n[2] <= x1 and n[3] <= y1]
-                if not before:
-                    continue
-                end = max(before)
-                last = steps[end][1]
-                substeps = {1, 2} <= {n[0] for n in marks[(book, q)][0] if n[1] < last[1] - 2
-                                      and n[2] >= last[2] - 10 and n[3] > last[3]}
-                # back to where it starts: the same "2x" next to its picture, above the
-                # first step's number, or where the numbers start again at 1
-                start = None
-                for k in range(end, max(-1, end - MAX_SUBMODEL), -1):
-                    p, n, _ = steps[k]
-                    if k < end and steps[k + 1][1][0] != n[0] + 1:
-                        break                                # another run of numbers
-                    first = min(j for j, st in enumerate(steps) if st[0] == p)
-                    opens = any(t == times and START_MARK * usual <= lh < END_MARK * usual and ly < n[3]
-                                and n[2] - 10 <= lx <= n[2] + 220
-                                and not any(st[0] == p and st[1][3] > ly - 5 and st[1][3] < n[3]
-                                            and abs(st[1][2] - n[2]) < 40 for st in steps[first:k])
-                                for t, lh, lx, ly, _, _ in marks[(book, p)][1])
-                    # (numbers starting at 1 count only for a short run of plain steps: the
-                    # manual itself starts at 1 too, and a single step may have sub-steps)
-                    if opens or (n[0] == 1 and q - p <= 2 and not substeps):
-                        start = k
-                        break
-                if start is None:
-                    continue
-                boxes = [k for k in range(start, end + 1) if steps[k][2]]
-                if len(boxes) >= 2:
-                    out.append((times, [i for k in boxes for i in steps[k][2]], (book, q)))
+                near = [(np.hypot(e.box[0] - n[2], e.box[3] - n[3]), k) for k, (q, n, _) in enumerate(steps)
+                        if q == e.page and e.box[3] <= n[3] + 5]
+                # (smaller numbers: only the boxes that aren't next to another number)
+                if near and not (small and any(
+                        np.hypot(e.box[0] - n[2], e.box[3] - n[3]) < min(near)[0] - 1
+                        for q, n in numbers if q == e.page and e.box[3] <= n[3] + 5)):
+                    steps[min(near)[1]][2].append(i)
+            for q in pages:
+                for times, h, x0, y0, x1, y1 in marks[(book, q)][1]:
+                    if h < END_MARK * usual or times < 2 or (q, x0, y0) in done:
+                        continue
+                    before = [k for k, (p, n, _) in enumerate(steps) if p == q and n[2] <= x1 and n[3] <= y1]
+                    if not before:
+                        continue
+                    end = max(before)
+                    last = steps[end][1]
+                    substeps = {1, 2} <= {n[0] for n in marks[(book, q)][0] if n[1] < last[1] - 2
+                                          and n[2] >= last[2] - 10 and n[3] > last[3]}
+                    # back to where it starts: the same "2x" next to its picture, above the
+                    # first step's number, or where the numbers start again at 1
+                    start = None
+                    for k in range(end, max(-1, end - MAX_SUBMODEL), -1):
+                        p, n, _ = steps[k]
+                        if k < end and steps[k + 1][1][0] != n[0] + 1:
+                            break                                # another run of numbers
+                        first = min(j for j, st in enumerate(steps) if st[0] == p)
+                        opens = any(t == times and START_MARK * usual <= lh < END_MARK * usual and ly < n[3]
+                                    and n[2] - 10 <= lx <= n[2] + 220
+                                    and not any(st[0] == p and st[1][3] > ly - 5 and st[1][3] < n[3]
+                                                and abs(st[1][2] - n[2]) < 40 for st in steps[first:k])
+                                    for t, lh, lx, ly, _, _ in marks[(book, p)][1])
+                        # (numbers starting at 1 count only for a short run of plain steps: the
+                        # manual itself starts at 1 too, and a single step may have sub-steps)
+                        if opens or (n[0] == 1 and q - p <= 2 and not substeps):
+                            start = k
+                            break
+                    if start is None:
+                        continue
+                    boxes = [k for k in range(start, end + 1) if steps[k][2]]
+                    if len(boxes) >= 2:
+                        done.add((q, x0, y0))
+                        out.append((times, [i for k in boxes for i in steps[k][2]], (book, q)))
     return out
+
+
+LOOSE_END = 3.1                # an end "2x" can be a bit smaller; then the parts list has to agree
+LOOSE_PAGES = 15
+
+
+def _possible_submodels(steps, marks: dict) -> list:
+    """Places where steps might be built more than once, going only by a "2x" that opens
+    and one that ends: [(times, [step entry numbers])]. Many are wrong; see check_submodels."""
+    out = []
+    for (book, q), (_, labels) in sorted(marks.items()):
+        heights = [l[1] for (b, _), m in marks.items() if b == book for l in m[1]]
+        usual = float(np.median(heights)) if heights else 0
+        for times, h, x0, y0, x1, y1 in labels:
+            if times < 2 or h < LOOSE_END * usual:
+                continue
+            for p in range(q, max(-1, q - LOOSE_PAGES), -1):
+                for t, lh, lx, ly, _, _ in marks.get((book, p), ((), ()))[1]:
+                    if t != times or not START_MARK * usual <= lh < h - 1 or (p == q and ly >= y0):
+                        continue
+                    members = [i for i, e in enumerate(steps) if e.book == book and p <= e.page <= q
+                               and (e.page > p or (e.box[0] >= lx - 200 and e.box[1] >= ly - 30))
+                               and (e.page < q or (e.box[0] <= x1 and e.box[1] <= y1))]
+                    if members and (times, members) not in out:
+                        out.append((times, members))
+    return out
+
+
+def check_submodels(steps, plist, cands, marks, submodels, models) -> None:
+    """Let the parts list decide which steps are built more than once.
+
+    Some manuals print the total in such steps, others the pieces for one. The layout
+    can't tell; but only one of the two adds up to the parts list."""
+    sure = [c[0][1] if c and c[0][0] >= MIN_SURE and (len(c) < 2 or c[0][0] - c[1][0] >= MAYBE_MARGIN) else None
+            for c in cands]
+
+    def found(parts) -> dict:
+        n: dict = {}
+        for e, j in zip(steps, sure):
+            if j in parts:
+                m = _model_of(models, e.book, e.page)
+                n[(j, m)] = n.get((j, m), 0) + e.count
+        return {j: max([v for (k, _), v in n.items() if k == j], default=0) for j in parts}
+
+    def compare(members, change) -> tuple:
+        """(parts that become exact, parts no longer exact, parts with too many) after the change."""
+        parts = {sure[i] for i in members} - {None}
+        before = found(parts)
+        change(members)
+        after = found(parts)
+        need = {j: plist[j].count for j in parts}
+        return (sum(after[j] == need[j] != before[j] for j in parts),
+                sum(before[j] == need[j] != after[j] for j in parts),
+                sum(after[j] > need[j] and after[j] > before[j] for j in parts))
+
+    def times_by(t):
+        def change(members):
+            for i in members:
+                steps[i].count = steps[i].count // steps[i].times * t
+                steps[i].times = t
+        return change
+    for times, members, _ in submodels:
+        members = [i for i in members if steps[i].times == times]
+        better, worse, _ = compare(members, times_by(1))
+        if better < 2 or better <= 2 * worse:
+            times_by(times)(members)                 # it was right
+    options = []
+    for times, members in _possible_submodels(steps, marks):
+        members = [i for i in members if steps[i].times == 1]
+        better, worse, over = compare(members, times_by(times))
+        times_by(1)(members)
+        if better >= 2 and not worse and not over:
+            options.append((better, -len(members), times, members))
+    for _, _, times, members in sorted(options, reverse=True):
+        if all(steps[i].times == 1 for i in members):
+            if compare(members, times_by(times))[1:] != (0, 0):
+                times_by(1)(members)
 
 
 SUBBUILD_LABEL = 1.4           # "2x" on a sub-build is printed twice as tall as a part's
@@ -1246,7 +1403,8 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
             if progress:
                 progress(k + 1, 2 * len(jobs))
     plist, steps = _split_entries(entries)
-    for times, members, _ in find_submodels(steps, marks):
+    submodels = find_submodels(steps, marks)
+    for times, members, _ in submodels:
         for i in members:
             if steps[i].times == 1:
                 steps[i].times = times
@@ -1278,6 +1436,7 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
             for f in [ex.submit(_mirror_job, items[i:i + 24]) for i in range(0, len(items), 24)]:
                 cands += f.result()
             models = find_models(steps, plist, cands, [(*k, max(v)) for k, v in sorted(numbers.items())])
+            check_submodels(steps, plist, cands, marks, submodels, models)
             if scale is not None:
                 groups, links = ex.submit(_group_job, steps).result()
                 near = [[] for _ in steps]

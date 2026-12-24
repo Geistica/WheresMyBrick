@@ -25,7 +25,8 @@ import settings as cfg
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "testset")
 MINIFIG_RE = re.compile(r"\b(Minifig|Torso|Legs|Hips|Hair|Headgear|Helmet|Neckwear|Cape|Weapon|Lightsaber|"
-                        r"Arm Mechanical|Leg Mechanical|Head Special)\b", re.I)     # same as in app.py
+                        r"Arm Mechanical|Leg Mechanical|Head Special|Head Wrap|Hat|Hood|Hipwear|Minidoll|Skeleton|"
+                        r"Equipment|Messenger Pouch|Sports)\b", re.I)     # same as in app.py
 
 
 def measure(folder: str, catalog, workers=8) -> dict:

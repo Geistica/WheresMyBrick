@@ -177,6 +177,14 @@ cell (lines, shade and colour), so one part that doesn't match counts.
 `spot_examples.csv` holds their measurements (no pictures), and
 `train_spots.py` trains it again and tests it on sets left out of the training.
 
+A second opinion comes from a small image network (`spot_net.onnx`, 2 MB), which
+looks at the pictures themselves: the piece, the drawing at the spot and what's
+around it. The app takes the average of the two. The network learned from about
+16,000 spots in sixteen sets: some labelled by eye, most of them taken from pieces
+the rules had already placed. Its example pictures come from LEGO's manuals, so they aren't
+included here. On sets left out of the training, the two together find about 7% more
+spots than the first model alone, at the same accuracy (88%).
+
 Some manuals print a thin red outline around the new pieces, like the 76139
 Batmobile. The app notices that and uses the outlines instead, also when the
 view turned: there, clearly more pieces get a box, and about as many are
@@ -262,7 +270,9 @@ to open it. The steps list those pieces again, so the preview isn't counted.
 Some parts of a model are built two or more times, but their steps are only
 printed once, with a very large "2x" at the end. When those steps show the
 pieces for one, the app works out which steps belong to it and multiplies
-their pieces. The page then says "1×, built 2 times".
+their pieces. The page then says "1×, built 2 times". Whether the
+printed numbers are for one or for all of them is checked against the parts
+list: only one of the two adds up.
 
 3-in-1 sets build several models from the same pieces, so their steps need far
 more pieces than the set has. The app then finds the step numbers where a new
@@ -298,24 +308,24 @@ may do a bit worse:
 | Set | Different pieces | Exact |
 |---|---|---|
 | 9515 (Star Wars, 2012) | 234 | 86% |
-| 42115 (Technic, 2020) | 294 | 92% |
-| 41395 (Friends, 2020) | 284 | 92% |
-| 76139 (Batman, 2019) | 496 | 93% |
-| 60215 (City, 2019) | 208 | 88% |
-| 21034 (Architecture, 2017) | 98 | 95% |
+| 42115 (Technic, 2020) | 294 | 94% |
+| 41395 (Friends, 2020) | 284 | 94% |
+| 76139 (Batman, 2019) | 496 | 95% |
+| 60215 (City, 2019) | 208 | 92% |
+| 21034 (Architecture, 2017) | 98 | 98% |
 | 7965 (Star Wars, 2011) | 249 | 86% |
-| 10497 (Icons, 2022) | 287 | 96% |
-| 10220 (Creator Expert, 2011) | 233 | 95% |
-| 8110 (Technic, 2011) | 218 | 86% |
-| 70618 (Ninjago, 2017) | 473 | 88% |
-| 75257 (Star Wars, 2019) | 356 | 89% |
+| 10497 (Icons, 2022) | 287 | 97% |
+| 10220 (Creator Expert, 2011) | 233 | 97% |
+| 8110 (Technic, 2011) | 223 | 94% |
+| 70618 (Ninjago, 2017) | 473 | 89% |
+| 75257 (Star Wars, 2019) | 356 | 90% |
 | 42093 (Technic, 2019) | 105 | 100% |
-| 10265 (Creator Expert, 2020) | 359 | 97% |
-| 31109 (Creator 3-in-1, 2020) | 359 | 90% |
+| 10265 (Creator Expert, 2020) | 359 | 98% |
+| 31109 (Creator 3-in-1, 2020) | 359 | 92% |
 | 75301 (Star Wars, 2021) | 137 | 85% |
 | 31088 (Creator 3-in-1, 2019) | 83 | 99% |
 | 31120 (Creator 3-in-1, 2021) | 318 | 96% |
-| 31058 (Creator 3-in-1, 2017) | 67 | 93% |
+| 31058 (Creator 3-in-1, 2017) | 67 | 99% |
 
 The last eleven were added later, as a check with manuals the rules weren't made
 for. Nine of them gave these results straight away. 8110 started at 72%, because
@@ -332,7 +342,7 @@ Most of what's left on 9515 are minifigure parts (30 of the 32): the manual
 shows minifigures already built, without a parts box, so there's nothing to
 find. The app says so for those parts ("Minifig part, shown built"). Other
 weak spots: pieces drawn very differently in the steps than in the parts
-list.
+list, and long hoses that only differ in length.
 
 ## Manuals without a text parts list
 
