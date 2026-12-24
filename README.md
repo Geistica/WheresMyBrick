@@ -165,13 +165,26 @@ Some steps list all their parts at the big number, but only have drawings for
 their sub-steps 1, 2, 3... There, each piece is looked for in all of the small
 drawings, and the model has to be surer to show a box.
 
+The app also follows the arrows printed in the manual. If a small box (a callout)
+shows some of the pieces, with an arrow to the model, it works out which of the
+step's pieces are drawn in there and looks for them where the arrow points. If it
+can't make out the piece itself, often because other pieces cover it, it marks the
+place the arrow points to: as **maybe here**, around everything drawn in the callout,
+if that shows several pieces. And if a piece is
+drawn loose, with a red or green arrow to its place, the loose piece gets the box.
+A small model, trained on about 280 of these arrows labelled by eye
+(`arrow_examples.csv`), checks the spots at callout arrows: if one looks wrong, you get
+that **maybe here** area instead.
+
 It's an estimate. Where the app is less sure, it shows a thinner yellow box that
 says **maybe here**: a bit more than half of those are right. Below that it shows
 nothing. Tested on a sample of pages
 from twelve sets, about 70% of the parts-box pieces get a normal box (59 to 89%,
 depending on the set), and in checks by eye about 4 in 5 were in the right place.
+Four sets it had never seen gave about the same (94 of 120 boxes right). Technic
+pins are the hardest: once they're in, there's hardly anything of them to see.
 
-The model learned from 1,262 spots in the twelve sets, labelled right or wrong by
+The model learned from 1,427 spots in sixteen sets, labelled right or wrong by
 eye. Among other things, it compares the piece's picture with the drawing cell by
 cell (lines, shade and colour), so one part that doesn't match counts.
 `spot_examples.csv` holds their measurements (no pictures), and
@@ -190,7 +203,7 @@ Batmobile. The app notices that and uses the outlines instead, also when the
 view turned: there, clearly more pieces get a box, and about as many are
 right.
 
-The boxes are worked out in the background, usually in 1 to 2 seconds a page. The
+The boxes are worked out in the background, usually in 1 to 3 seconds a page. The
 next pages with the piece are done ahead, so there's mostly no wait on those.
 
 Turn it off in Settings
@@ -301,7 +314,7 @@ often than the list says and a look-alike less often, the doubtful entries
 are marked **maybe** for both instead of guessing. Only when one of the two parts is
 complete without them, and the other is missing exactly these, the quantities decide.
 
-Tested on nineteen sets ("exact" = the count found is exactly the parts list
+Tested on 23 sets ("exact" = the count found is exactly the parts list
 quantity). The matching settings were tuned on the first two. The rules for
 reading labels and repeated builds were worked out on the first eight, so other sets
 may do a bit worse:
@@ -327,12 +340,17 @@ may do a bit worse:
 | 31088 (Creator 3-in-1, 2019) | 83 | 100% |
 | 31120 (Creator 3-in-1, 2021) | 318 | 96% |
 | 31058 (Creator 3-in-1, 2017) | 67 | 99% |
+| 60337 (City, 2022) | 213 | 80% |
+| 76388 (Harry Potter, 2021) | 289 | 88% |
+| 42096 (Technic, 2019) | 177 | 96% |
+| 21318 (Ideas, 2019) | 483 | 93% |
 
-The last eleven were added later, as a check with manuals the rules weren't made
-for. Nine of them gave these results straight away. 8110 started at 72%, because
+The last fifteen were added later, as a check with manuals the rules weren't made
+for. Thirteen of them gave these results straight away. 8110 started at 72%, because
 its length numbers weren't read properly on blue pages. 31109 started at 11%,
 because its three models were added up. Both are fixed now, and the other three
-3-in-1 sets were only tried after that.
+3-in-1 sets were only tried after that. Most of what's missing in 60337 and 76388
+are minifigure parts.
 
 `evaluate.py` measures this again: put each set's PDFs in a folder of its own
 under `testset` and run `.venv\Scripts\python evaluate.py`.
@@ -424,6 +442,7 @@ The mouse wheel flips pages when the whole page is visible. Ctrl+wheel zooms.
 | `app.py` | The desktop app |
 | `where_added.py` | Estimates where a piece was added, by comparing a step with the one before |
 | `manual_index.py` | Reads the parts boxes and parts list of a manual |
+| `arrows.py` | Finds the arrows printed in a manual and where they point |
 | `page_text.py` | The words on a page; reads the numbers on scanned pages |
 | `finder.py` | Picture search (also a command-line tool) |
 | `lego_download.py` | Finds and downloads manuals on lego.com |

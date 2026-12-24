@@ -33,6 +33,7 @@ import cv2
 import numpy as np
 import pymupdf
 
+import arrows
 import page_text
 
 try:
@@ -62,11 +63,18 @@ FITS_PIECES = 1.6             # at most this many times their size
 ALL_NEW_FIRST = 4.0           # like ALL_NEW, for the very first step
 COLOUR_TOL = 16               # Lab distance for "same colour as the piece"
 OUTLINE_SCALE = 1.2           # model compared with the parts box, in manuals with outlines
+IN_CALLOUT = 0.5              # a piece is drawn in a callout if the model is this sure
+DRAWING_FITS = 1.0            # a callout's whole drawing was found on the model
+DRAWN_AT = (0.72, 0.8, 0.9, 1.0, 1.1, 1.22, 1.35)     # its size there
+MIN_SURE_AT_TIP = 0.35        # near an arrow's tip there aren't many other places
+MIN_SURE_LOOSE = 0.5
+MIN_SURE_ARROW = 0.15         # below this, the app only shows about where the arrow points, as "maybe here"
+FAR_FROM_TIP = 0.6            # how much less sure a spot is if it's a whole drawing away from the tip
 NUM_RE = re.compile(r"^\d{1,3}$")
 
 
-def _render(page: pymupdf.Page) -> np.ndarray:
-    z = Z / page_text.scale(page)              # scanned pages are stored larger
+def _render(page: pymupdf.Page, z: float = Z) -> np.ndarray:
+    z = z / page_text.scale(page)              # scanned pages are stored larger
     pix = page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False, colorspace=pymupdf.csRGB)
     rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, 3)
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -95,6 +103,9 @@ def _fill_holes(m):
 
 
 # what the model judges a possible spot by, in the order of _possible()
+TIP_FEATURES = ("own", "drawn", "best", "both", "away", "best_away", "fits", "at_drawing", "at_drawing_fits", "before",
+                "patch", "alike", "alike_best", "new", "on_model", "size", "pieces", "recognised", "side", "off",
+                "best_margin", "away_margin", "at_drawing_margin", "alike_margin")    # see _tip_spots()
 FEATURES = ("fit", "edge", "new", "colour", "margin", "mix", "side", "area", "others", "texture", "pieces",
             "changed", "change_fits", "light", "copies", "spots", "rank", "scale", "side_fit", "fit_edge",
             "on_model", "shade", "tint", "lines", "ring", "not_compared",
@@ -184,6 +195,12 @@ def _overlap(a, b) -> float:
     w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
     h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
     return max(0, w) * max(0, h) / max(1, min(a[2] * a[3], b[2] * b[3]))
+
+
+def _distance(point, box) -> float:
+    """From a point to a box (x, y, w, h); 0 inside it."""
+    (px, py), (x, y, w, h) = point, box
+    return float(np.hypot(max(x - px, 0, px - x - w), max(y - py, 0, py - y - h)))
 
 
 def _same_spot(a, b) -> bool:
@@ -387,6 +404,7 @@ class WhereAdded:
         self._working = None              # the page being worked on
         self._ahead = 0                   # counts look_ahead() calls: only the latest goes on
         self._pages = {}                  # (book, page) -> (img, mask, numbers)
+        self._arrows = {}                 # (book, page) -> what _read_arrows() found
         self._turns = {}                  # (book, page) -> "turn the model" signs (px)
         self._outlines = {}               # (book, page) -> areas in printed outlines
         self._has_outlines = {}           # book -> does it print them?
@@ -407,6 +425,7 @@ class WhereAdded:
         self.maybe = {}                   # the same for spots the model isn't sure about
         self._net = None                  # the image network, once it's needed (False: there is none)
         self._unsure = {}                 # those of the step being worked on, in its picture
+        self._areas = set()               # ids of entries where that's the area around all of a callout's pieces
 
     # ------------------------------------------------------------ pages
     def _doc(self, book):
@@ -721,12 +740,12 @@ class WhereAdded:
         x, y, w, h = st[c][:4]
         return p[y:y + h, x:x + w], (comp[y:y + h, x:x + w] == c).astype(np.uint8)
 
-    def _possible(self, C_img, C_m, changed, e, ents, scale, img, compared=True) -> list:
+    def _possible(self, C_img, C_m, changed, e, ents, scale, img, compared=True, cut=None) -> list:
         """Possible spots of a piece, best first: [(box in C_img, measurements, pictures
         for the image network)]. Its own
         picture is slid over the changed area at every likely size, as it is and mirrored:
         that's about how a piece looks when it's placed a quarter turn from there."""
-        cut, (col, area, _) = self._cutout(img, e), self._piece(img, e)
+        cut, (col, area, _) = cut or self._cutout(img, e), self._piece(img, e)
         on = np.argwhere(changed > 0)
         if cut is None or col is None or min(cut[0].shape[:2]) < 8 or not len(on):
             return []
@@ -812,10 +831,11 @@ class WhereAdded:
                 out[id(e)] = boxes
         return out
 
-    def _judged(self, C_img, C_m, changed, e, ents, scale, img, compared=True) -> list:
-        """_possible() spots with how sure the trained model is: [(box, 0 to 1)]."""
+    def _judged(self, C_img, C_m, changed, e, ents, scale, img, compared=True, cut=None) -> list:
+        """_possible() spots with how sure the trained model is: [(box, 0 to 1)].
+        cut: another (picture, mask) of the piece than the one in its parts box."""
         self._check()
-        spots = self._possible(C_img, C_m, changed, e, ents, scale, img, compared)
+        spots = self._possible(C_img, C_m, changed, e, ents, scale, img, compared, cut)
         if not spots:
             return []
         score = model_input([f for _, f, _ in spots], spot_model.MEAN, spot_model.SPREAD) @ spot_model.WEIGHTS
@@ -966,6 +986,389 @@ class WhereAdded:
                 out[id(e)] = boxes
         return out
 
+    # ------------------------------------------------------------ arrows
+    def _read_arrows(self, book, i) -> tuple:
+        """(callouts with arrows, coloured arrows outside callouts) of a page, in its pixels.
+        A callout is (box, [(tip, direction)], (picture, mask), its main drawing or None);
+        that's the drawing of the last sub-step, and what the arrow's end looks like."""
+        key = (book, i)
+        if key in self._arrows:
+            return self._arrows[key]
+        page, (img, _, _) = self._doc(book)[i], self._page(book, i)
+        panels = _layout(_lab(img))[1]
+        ents = [((e.box[0] + e.box[2]) / 2 * Z, (e.box[1] + e.box[3]) / 2 * Z) for e in self._by_page.get(key, [])]
+        inside = lambda p, b, more=0: b[0] - more < p[0] < b[0] + b[2] + more and b[1] - more < p[1] < b[1] + b[3] + more
+        boxes = [p for p in panels if not _is_turn_icon(img, p) and not any(inside(e, p, 3) for e in ents)]
+        big, q = _render(page, arrows.K), arrows.K / Z
+        larger = lambda b: tuple(int(v * q) for v in b)
+        callouts = []
+        if boxes:
+            z = Z / page_text.scale(page)
+            words = [(*(v * z for v in w[:4]), w[4]) for w in page_text.words(page)]
+            for box, tips in zip(boxes, arrows.callout_tips(big, [larger(p) for p in panels], [larger(p) for p in boxes])):
+                tips = [((t[0] / q, t[1] / q), d) for t, d in tips]
+                tips = [t for t in tips if not any(inside(t[0], p) for p in panels)]     # a callout in a callout
+                if tips:
+                    mine = [w for w in words if inside(((w[0] + w[2]) / 2, (w[1] + w[3]) / 2), box)]
+                    callouts.append((box, tips, *self._drawings(img, box, mine)))
+        loose = [(np.array(t) / q, np.array(a) / q) for t, a in arrows.coloured(big)]
+        loose = [(t, a) for t, a in loose if not any(inside(a, p, 3) for p in panels)]
+        if len(self._arrows) > 12:
+            self._arrows.pop(next(iter(self._arrows)))
+        self._arrows[key] = callouts, loose
+        return self._arrows[key]
+
+    @staticmethod
+    def _drawings(img, box, words) -> tuple:
+        """((picture, mask), main drawing) of a callout. The drawing is (box, picture, mask)."""
+        x, y, w, h = box
+        pic = img[y:y + h, x:x + w]
+        lab = _lab(pic)
+        px = lab[::2, ::2].reshape(-1, 3)
+        q = (px / 6).astype(np.int32)
+        keys = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
+        vals, counts = np.unique(keys, return_counts=True)
+        m = (np.sqrt(((lab - np.median(px[keys == vals[counts.argmax()]], axis=0)) ** 2).sum(2)) > 14).astype(np.uint8)
+        for x0, y0, x1, y1, _ in words:
+            m[max(0, int(y0 - y) - 2):int(y1 - y) + 3, max(0, int(x0 - x) - 2):int(x1 - x) + 3] = 0
+        m[:4], m[-4:], m[:, :4], m[:, -4:] = 0, 0, 0, 0
+        m = (_fill_holes(cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) * 255) > 0).astype(np.uint8)
+        n, comp, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(m, np.ones((3, 3), np.uint8)))
+        found = []
+        for c in range(1, n):
+            a, b, cw, ch, area = st[c]
+            if area >= 90 and min(cw, ch) >= 7:
+                cut = np.s_[b:b + ch, a:a + cw]
+                found.append(((int(a), int(b), int(cw), int(ch)), pic[cut], ((comp[cut] == c) & (m[cut] > 0)).astype(np.uint8)))
+        steps = [(w[0] - x, w[1] - y, int(w[4])) for w in words if w[4] in "123456789"]
+        if len(steps) > 1:
+            def step_of(d):
+                cx, cy = d[0][0] + d[0][2] / 2, d[0][1] + d[0][3] / 2
+                return min(((np.hypot(cx - a, cy - b), n) for a, b, n in steps if cx > a - 5 and cy > b - 8), default=(0, 0))[1]
+            last = max(n for _, _, n in steps)
+            found = [d for d in found if step_of(d) == last] or found
+        return (pic, m), max(found, key=lambda d: d[2].sum(), default=None)
+
+    @staticmethod
+    def _find_drawing(C_img, changed, drawing, tip, direction) -> tuple:
+        """Looks for a callout's drawing where its arrow points: (how well it fits, box)."""
+        (_, _, w0, h0), p, m = drawing
+        (tx, ty), (H, W) = tip, C_img.shape[:2]
+        cx, cy = tx + direction[0] * w0 / 2, ty + direction[1] * h0 / 2
+        rx, ry = 1.45 * w0 + 14, 1.45 * h0 + 14
+        xa, xb, ya, yb = int(max(0, cx - rx)), int(min(W, cx + rx)), int(max(0, cy - ry)), int(min(H, cy + ry))
+        win, best = C_img[ya:yb, xa:xb], (0.0, None)
+        if min(win.shape[:2]) < 10:
+            return best
+        edges, winf, new = _edges(win), win.astype(np.float32), (changed[ya:yb, xa:xb] > 0).astype(np.float32)
+        for z in DRAWN_AT:
+            t = cv2.resize(p, None, fx=z, fy=z)
+            k = cv2.resize(m, (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST).astype(np.float32)
+            h, w = k.shape
+            if h >= win.shape[0] or w >= win.shape[1] or min(h, w) < 7:
+                continue
+            fit = cv2.matchTemplate(winf, t.astype(np.float32), cv2.TM_CCOEFF_NORMED, mask=np.dstack([k] * 3))
+            edge = cv2.matchTemplate(edges, _edges(t), cv2.TM_CCOEFF_NORMED, mask=k)
+            fit[~np.isfinite(fit)] = 0
+            edge[~np.isfinite(edge)] = 0
+            ys, xs = np.mgrid[:fit.shape[0], :fit.shape[1]]
+            away = np.hypot(np.maximum(np.maximum(xs + xa - tx, tx - xs - xa - w), 0),
+                            np.maximum(np.maximum(ys + ya - ty, ty - ys - ya - h), 0))      # tip to drawing
+            mix = fit + 0.6 * edge + 0.3 * cv2.matchTemplate(new, k, cv2.TM_CCORR) / k.sum() \
+                + (0.12 if z == 1 else 0) - 0.02 * np.maximum(away - 4, 0)
+            _, v, _, (x, y) = cv2.minMaxLoc(mix)
+            if v > best[0]:
+                best = float(v), (int(x + xa), int(y + ya), w, h)
+        return best
+
+    def _in_callout(self, img, ents, pic, m) -> dict:
+        """{id(entry): [(how sure, box)]} of the pieces drawn in a callout, surest first."""
+        pad = 20
+        pic = cv2.copyMakeBorder(pic, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+        m = cv2.copyMakeBorder(m * 255, pad, pad, pad, pad, cv2.BORDER_CONSTANT)
+        seen, lab = [], _lab(pic)
+        for e in ents:
+            same, filled = self._same_colour(img, e, lab)
+            spots = [(sure, id(e), (int(b[0]) - pad, int(b[1]) - pad, *b[2:]))
+                     for b, sure in self._judged(pic, m, m, e, ents, 1.0, img, compared=False)
+                     if same[b[1]:b[1] + b[3], b[0]:b[0] + b[2]].mean() >= 0.3 * filled]
+            if len(ents) == 1 and spots and max(spots)[0] < IN_CALLOUT:
+                seen.append(max(spots))                          # it can't be anything else
+            seen += [s for s in spots if s[0] >= IN_CALLOUT]
+        out, taken = {}, []
+        for sure, k, box in sorted(seen, key=lambda s: -s[0]):   # each drawing is only one piece
+            if not any(_overlap(box, o) > 0.5 for o in taken):
+                taken.append(box)
+                out.setdefault(k, []).append((sure, box))
+        return out
+
+    def _follow_callouts(self, img, ents, callouts, C_img, C_m, changed, scale, b, spots) -> set:
+        """Pieces shown in a callout go where its arrow points: changes the spots (boxes in
+        C_img, which is the part b of the page) and returns the ids of these entries."""
+        H, W = C_m.shape
+        got, zones, drawn, guessed, doubted = {}, {}, Counter(), {}, {}
+        lab, judged_here = _lab(C_img), {}
+        for box, tips, (pic, m), drawing in callouts:
+            tips = [((t[0] - b[0], t[1] - b[1]), d) for t, d in tips
+                    if b[0] - 10 < t[0] < b[2] + 10 and b[1] - 10 < t[1] < b[3] + 10]
+            shown = self._in_callout(img, ents, pic, m) if tips and drawing else {}
+            if not shown:
+                continue
+            (fx, fy, fw, fh), _, fm = drawing
+            for tip, d in tips:
+                self._check()
+                fits, whole = self._find_drawing(C_img, changed, drawing, tip, d)
+                there = whole
+                if fits >= DRAWING_FITS:
+                    zone = (there[0] - 6, there[1] - 6, there[2] + 12, there[3] + 12)
+                else:
+                    there = None
+                    cx, cy, zw, zh = tip[0] + d[0] * fw / 2, tip[1] + d[1] * fh / 2, 0.8 * fw + 12, 0.8 * fh + 12
+                    zone = (int(cx - zw), int(cy - zh), int(2 * zw), int(2 * zh))
+                near = np.zeros_like(C_m)
+                near[max(0, zone[1]):max(0, zone[1] + zone[3]), max(0, zone[0]):max(0, zone[0] + zone[2])] = 255
+                new = changed & near
+                if (new > 0).sum() <= 0.15 * fm.sum():
+                    new = C_m & near
+                pw, ph = (max(o[k] for v in shown.values() for _, o in v) for k in (2, 3))
+                about = self._area(C_m, there if there and there[2] * there[3] >= 0.5 * pw * ph else None,
+                                   tip, d, max(fw, pw), max(fh, ph))
+                for e in ents:                         # about: where all that's drawn in the callout goes
+                    if id(e) not in shown:
+                        continue
+                    zones.setdefault(id(e), []).append(zone)
+                    drawn[id(e)] += len(shown[id(e)])
+                    x, y, w, h = shown[id(e)][0][1]
+                    same, filled = self._same_colour(img, e, lab)
+                    mine, spot = got.setdefault(id(e), []), None
+                    if there and fx - 4 <= x and fy - 4 <= y and x + w <= fx + fw + 4 and y + h <= fy + fh + 4:
+                        z = there[2] / fw              # the whole drawing was found, so the piece is, too
+                        spot = (int(there[0] + (x - fx) * z), int(there[1] + (y - fy) * z), int(w * z), int(h * z))
+                        x0, y0 = max(0, spot[0]), max(0, spot[1])
+                        there_too = C_m[y0:spot[1] + spot[3], x0:spot[0] + spot[2]] > 0
+                        if not there_too.size or there_too.mean() < 0.3:
+                            spot = None                # beside the model
+                    before = [o for o in spots.get(id(e), []) if zone[0] <= o[0] + o[2] / 2 <= zone[0] + zone[2]
+                              and zone[1] <= o[1] + o[3] / 2 <= zone[1] + zone[3]
+                              and not any(_overlap(o, g) > 0.5 for g in mine)]
+                    away = [_distance(tip, o) for o in before]
+                    if spot is None and before and min(away) < 10 * Z:     # found there already
+                        spot = before[int(np.argmin(away))]
+                    if spot is None:                   # look for its two pictures near the tip
+                        cut = np.s_[max(0, y):y + h, max(0, x):x + w]
+                        judged = self._judged_once(judged_here, C_img, C_m, new, e, ents, scale, img)
+                        if m[cut].any() and min(m[cut].shape) >= 8:
+                            judged = judged + self._judged_once(judged_here, C_img, C_m, new, e, ents, scale, img,
+                                                                cut=(pic[cut], m[cut]))
+                        judged = [(sure - FAR_FROM_TIP * max(0, _distance(tip, o) - 6) / max(fw, fh, 30), o)
+                                  for o, sure in judged if not any(_overlap(o, g) > 0.5 for g in mine)
+                                  and same[o[1]:o[1] + o[3], o[0]:o[0] + o[2]].mean() >= 0.3 * filled]
+                        sure, o = max(judged, default=(0, None))
+                        if sure >= MIN_SURE_LOOSE:
+                            spot = o
+                        else:                          # only part of it can be seen, but its colour stands out?
+                            spot = self._stands_out(same & ((C_m & near) > 0), filled, (w, h), tip, mine,
+                                                     0.6 * max(fw, fh) + 10) \
+                                or (before[0] if before else there if len(shown) == 1 else None)
+                        if spot is None and sure >= MIN_SURE_AT_TIP:
+                            if len(shown) > 1:
+                                guessed.setdefault(id(e), []).append(about)
+                                continue
+                            spot = o
+                    if spot is None:                   # the arrow ends at the piece, so it's about there
+                        w, h = min(w, 1.5 * h), min(h, 1.5 * w)       # a long piece may lie any way
+                        spot = there or (int(np.clip(tip[0] + d[0] * w * 0.45 - w / 2, 0, W - 5)),
+                                int(np.clip(tip[1] + d[1] * h * 0.45 - h / 2, 0, H - 5)), int(w), int(h))
+                        if len(shown) > 1:             # but it might be any of these pieces
+                            guessed.setdefault(id(e), []).append(about)
+                            continue
+                    if any(_overlap(spot, g) > 0.5 for g in mine):
+                        continue
+                    if self._sure_at_tip(spot, self._tip_spots(
+                            img, ents, e, shown, pic, m, drawing, (fits, whole), tip, d, C_img, C_m, changed, scale,
+                            same, filled, spots.get(id(e), []), mine, judged_here)) < MIN_SURE_ARROW:
+                        doubted.setdefault(id(e), []).append(spot)
+                        guessed.setdefault(id(e), []).append(about)
+                    else:
+                        mine.append(spot)
+        for e in ents:
+            if id(e) not in got:
+                continue
+            copies = max(1, e.count // e.times)
+            mine = got[id(e)][:copies]
+            for o in spots.get(id(e), []):             # found without the arrow: a copy that isn't in a callout?
+                cx, cy = o[0] + o[2] / 2, o[1] + o[3] / 2
+                if len(mine) < copies and not any(_overlap(o, g) > 0.5 for g in mine + doubted.get(id(e), [])) and (
+                        drawn[id(e)] < copies or any(x <= cx <= x + w and y <= cy <= y + h for x, y, w, h in zones[id(e)])):
+                    mine.append(o)
+            self._unsure.pop(id(e), None)
+            if mine:
+                spots[id(e)] = mine
+            else:
+                spots.pop(id(e), None)
+                self._unsure[id(e)] = list(dict.fromkeys(guessed[id(e)]))[:copies]
+                self._areas.add(id(e))
+        return set(got)
+
+    @staticmethod
+    def _area(C_m, there, tip, d, w, h) -> tuple:
+        """About where a drawing of this size goes: where it was found, or else at the
+        arrow's tip. Without what's beside the model."""
+        H, W = C_m.shape
+        x, y, w, h = there or (int(np.clip(tip[0] + d[0] * w * 0.45 - w / 2, 0, max(0, W - w))),
+                               int(np.clip(tip[1] + d[1] * h * 0.45 - h / 2, 0, max(0, H - h))), int(w), int(h))
+        x0, y0 = max(0, x), max(0, y)
+        on = C_m[y0:y + h, x0:x + w] > 0
+        cols, rows = np.flatnonzero(on.sum(0) > 2), np.flatnonzero(on.sum(1) > 2)
+        if len(cols) < 12 or len(rows) < 12:
+            return x, y, w, h
+        return x0 + int(cols[0]), y0 + int(rows[0]), int(cols[-1] - cols[0]) + 1, int(rows[-1] - rows[0]) + 1
+
+    def _judged_once(self, done, C_img, C_m, new, e, ents, scale, img, cut=None) -> list:
+        """_judged(), but the same question is only worked out once (done: the answers so far)."""
+        key = (id(e), new.tobytes(), cut and (cut[0].shape, cut[0].tobytes()))
+        if key not in done:
+            done[key] = self._judged(C_img, C_m, new, e, ents, scale, img, cut=cut)
+        return done[key]
+
+    def _sure_at_tip(self, spot, judged) -> float:
+        """How sure the model trained on arrows is of a spot (judged: _tip_spots())."""
+        alike, f = max(((_overlap(spot, o), f) for o, f in judged), key=lambda v: v[0], default=(0, None))
+        if spot_model is None:
+            return 1.0
+        if alike <= 0.5:
+            return 0.0
+        z = (np.array(f) - spot_model.ARROW_MEAN) / spot_model.ARROW_SPREAD
+        return float(1 / (1 + np.exp(-np.append(z, 1.0) @ spot_model.ARROW_WEIGHTS)))
+
+    def _tip_spots(self, img, ents, e, shown, pic, m, drawing, found, tip, d, C_img, C_m, changed, scale,
+                   same, filled, before, taken, judged) -> list:
+        """Every possible spot of a piece at the arrow of the callout that shows it:
+        [(box in C_img, TIP_FEATURES)]. found: what _find_drawing() says, judged: see _judged_once()."""
+        (fx, fy, fw, fh), _, fm = drawing
+        (fits, there), (seen, (x, y, w, h)) = found, shown[id(e)][0]
+        H, W = C_m.shape
+        size = max(fw, fh, 30)
+        cx, cy, zw, zh = tip[0] + d[0] * fw / 2, tip[1] + d[1] * fh / 2, 0.8 * fw + 12, 0.8 * fh + 12
+        near = np.zeros_like(C_m)
+        zone = (int(cx - zw), int(cy - zh), int(2 * zw), int(2 * zh))    # the same as in _follow_callouts()
+        near[max(0, zone[1]):max(0, zone[1] + zone[3]), max(0, zone[0]):max(0, zone[0] + zone[2])] = 255
+        new = changed & near
+        if (new > 0).sum() <= 0.15 * fm.sum():
+            new = C_m & near
+        part = None                                    # where it is if the whole drawing is there
+        if there and fx - 4 <= x and fy - 4 <= y and x + w <= fx + fw + 4 and y + h <= fy + fh + 4:
+            z = there[2] / fw
+            part = (int(there[0] + (x - fx) * z), int(there[1] + (y - fy) * z), int(w * z), int(h * z))
+        cut = np.s_[max(0, y):y + h, max(0, x):x + w]
+        own = self._judged_once(judged, C_img, C_m, new, e, ents, scale, img)
+        drawn = self._judged_once(judged, C_img, C_m, new, e, ents, scale, img, cut=(pic[cut], m[cut])) \
+            if m[cut].any() and min(m[cut].shape) >= 8 else []
+        patch = self._stands_out(same & ((C_m & near) > 0), filled, (w, h), tip, taken, 0.8 * size + 10)
+        before = [o for o in before if zw * 1.2 > abs(o[0] + o[2] / 2 - cx) and zh * 1.2 > abs(o[1] + o[3] / 2 - cy)]
+        out = []
+        for o in [part, *before, *(o for o, _ in own[:4]), *(o for o, _ in drawn[:4]), patch]:
+            if o is None or o[0] + o[2] <= 0 or o[1] + o[3] <= 0 or o[0] >= W or o[1] >= H \
+                    or any(_overlap(o, g) > 0.5 for g in taken) or any(_overlap(o, g) > 0.7 for g, _ in out):
+                continue
+            here = np.s_[max(0, o[1]):o[1] + o[3], max(0, o[0]):o[0] + o[2]]
+            a, b = (max((s for g, s in j if _overlap(o, g) > 0.5), default=0.02) for j in (own, drawn))
+            away = _distance(tip, o) / size
+            alike = min(float(same[here].mean()) / max(filled, 0.05), 1.5)
+            at_part = _overlap(o, part) if part else 0.0
+            out.append((o, [
+                a, b, max(a, b), a * b, min(away, 1.5), max(a, b) * min(away, 1.5),
+                fits, at_part, at_part * fits, float(bool(before) and max(_overlap(o, g) for g in before) > 0.5),
+                float(bool(patch) and _overlap(o, patch) > 0.3), alike, alike * max(a, b),
+                float((changed[here] > 0).mean()), float((C_m[here] > 0).mean()),
+                abs(float(np.log(o[2] * o[3] / max(1, w * h)))), float(np.log(len(shown))), seen,
+                float(np.log(max(8, min(w, h)))), float(np.hypot(o[0] + o[2] / 2 - cx, o[1] + o[3] / 2 - cy)) / size]))
+        # how it compares with the others
+        for k in (2, 4, 8, 11):
+            v = [f[k] for _, f in out]
+            for n, (_, f) in enumerate(out):
+                rest = v[:n] + v[n + 1:]
+                f.append(f[k] - (max(rest) if k != 4 else min(rest)) if rest else 0.3 * (1 if k != 4 else -1))
+        return out
+
+    def _same_colour(self, img, e, lab) -> tuple:
+        """(where a picture has a piece's colour, how much of the piece's own box has it)"""
+        col = self._piece(img, e)[0]
+        if col is None:
+            return np.ones(lab.shape[:2], bool), 0.0
+        x0, y0, x1, y1 = (max(0, int(round(v * Z))) for v in e.box)
+        near = lambda a: np.sqrt((((a - col) / np.float32([1.8, 1, 1])) ** 2).sum(2)) < COLOUR_TOL
+        return near(lab), float(near(_lab(img[y0:y1, x0:x1])).mean())
+
+    @staticmethod
+    def _stands_out(same, filled, size, tip, taken, reach) -> Optional[tuple]:
+        """The patch of a piece's colour nearest to an arrow's tip, if there isn't much else of it.
+        filled: how much of the piece's own box has its colour; reach: how far away it may be."""
+        expected = filled * size[0] * size[1]
+        if same.sum() > 2.5 * expected:
+            return None
+        n, comp, st, _ = cv2.connectedComponentsWithStats(
+            cv2.morphologyEx(same.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)))
+        real = np.bincount(comp[same], minlength=n)
+        most = 1.4 * max(size)
+        boxes = [tuple(int(v) for v in s[:4]) for s, px in zip(st[1:n], real[1:n])
+                 if s[4] >= max(40, 0.2 * expected) and px >= 0.4 * filled * s[2] * s[3]
+                 and max(s[2], s[3]) <= most and min(s[2], s[3]) >= 5]
+        return min((o for o in boxes if _distance(tip, o) <= reach and not any(_overlap(o, g) > 0.5 for g in taken)),
+                   default=None, key=lambda o: _distance(tip, o))
+
+    def _follow_loose(self, img, ents, moves, C_img, C_m, scale, b, spots):
+        """A piece drawn loose, with a coloured arrow to its place, is where the arrow starts."""
+        moves = [(t - b[:2], a - b[:2]) for t, a in moves if b[0] < a[0] < b[2] and b[1] < a[1] < b[3]]
+        if not moves or not ents or len(moves) > 12:
+            return
+        free = (C_m > 0).astype(np.uint8)              # the drawings without the arrows
+        for t, a in moves:
+            cv2.line(free, tuple(int(v) for v in t), tuple(int(v) for v in a), 0, 7)
+            cv2.circle(free, tuple(int(v) for v in t), 9, 0, -1)
+        n, comp, st, _ = cv2.connectedComponentsWithStats(free)
+        starts = {}
+        for t, a in moves:
+            x, y = (a + 5 * (a - t) / max(1, np.hypot(*(a - t)))).astype(int)
+            near = comp[max(0, y - 9):y + 10, max(0, x - 9):x + 10]
+            near = near[near > 0]
+            if len(near) > 5:
+                c = int(np.bincount(near).argmax())
+                starts[c] = [int(v) for v in st[c]]
+        found = []
+        for e in ents:
+            col, area, (ph, pw) = self._piece(img, e)
+            if col is None:
+                continue
+            for x, y, w, h, size in starts.values():
+                wide, high = w / (pw * scale), h / (ph * scale)      # often drawn bigger than in the parts box
+                if not 0.7 < wide < 1.8 or not 0.65 < high < 1.8 or not 0.7 < wide / high < 1.45 \
+                        or not 0.5 < size / (area * scale * scale) / (wide * high) < 2:
+                    continue
+                # of two similar pieces, the one with the right length
+                off = 0.5 * min(abs(np.log(np.sqrt(wide * high) / z)) for z in (1, TRUE_SIZE[1]))
+                alike = np.sqrt((((_lab(C_img[y:y + h, x:x + w]) - col) / np.float32([1.8, 1, 1])) ** 2).sum(2)) < COLOUR_TOL
+                if alike.sum() < 0.25 * area * scale * scale:
+                    continue
+                only = np.zeros_like(C_m)
+                only[max(0, y - 6):y + h + 6, max(0, x - 6):x + w + 6] = 255
+                sure = max((s for o, s in self._judged(C_img, C_m, C_m & only, e, ents, scale, img)
+                            if _overlap(o, (x, y, w, h)) > 0.4), default=0)
+                if sure >= MIN_SURE_LOOSE:
+                    found.append((sure - off, e, (x, y, w, h)))
+        got, taken = {}, []
+        for _, e, box in sorted(found, key=lambda f: -f[0]):
+            if len(got.get(id(e), [])) < max(1, e.count // e.times) and box not in taken:
+                taken.append(box)
+                got.setdefault(id(e), []).append(box)
+        for e in ents:
+            if id(e) in got:
+                mine = got[id(e)]
+                mine += [o for o in spots.get(id(e), []) if not any(_overlap(o, g) > 0.3 for g in mine)][
+                    :max(1, e.count // e.times) - len(mine)]
+                spots[id(e)] = mine
+                self._unsure.pop(id(e), None)
+
     def _entries_of_step(self, book, i, n, nums):
         """Parts-box entries above step n's number (nearest number wins)."""
         mine = next(bb for k, bb in nums if k == n)
@@ -1113,7 +1516,7 @@ class WhereAdded:
 
         def add(b, spots):
             sure = [o for boxes in spots.values() for o in boxes]
-            unsure = {eid: [o for o in boxes if not any(_overlap(o, s) > 0.5 for s in sure)]
+            unsure = {eid: [o for o in boxes if eid in self._areas or not any(_overlap(o, s) > 0.5 for s in sure)]
                       for eid, boxes in self._unsure.items() if eid not in spots}
             for to, found in ((out, spots), (maybe, unsure)):
                 for eid, boxes in found.items():
@@ -1126,12 +1529,21 @@ class WhereAdded:
             for b, sure, self._unsure in self._in_sub_steps(book, i, self._by_page[(book, i)], nums, sub[1]):
                 add(b, sure)
             return out, maybe
+        regions = {}
+
+        def step_at(tips):
+            """The step whose drawing the arrows of a callout point at (drawings can overlap)."""
+            hit = [((r[2] - r[0]) * (r[3] - r[1]), k) for k, r in regions.items() if r and any(
+                r[0] - 10 < t[0] < r[2] + 10 and r[1] - 10 < t[1] < r[3] + 10 for t, _ in tips)]
+            return min(hit, default=(0, None))[1]
+        if spot_model:
+            regions = {n: self._region(book, i, n) for n, _ in nums}
         for n, _ in nums:
             ents = self._entries_of_step(book, i, n, nums)
             if not ents:
                 continue
             b = self._region(book, i, n)
-            self._unsure = {}
+            self._unsure, self._areas = {}, set()
             if not b:
                 continue
             if self._prints_outlines(book):
@@ -1148,5 +1560,11 @@ class WhereAdded:
                 spots = self._not_compared(img, ents, C_img, C_m)
             else:
                 spots = self._spots(img, ents, C_img, C_m, *found, b[0], b[1])
+            if spot_model:
+                callouts, moves = self._read_arrows(book, i)
+                callouts = [c for c in callouts if step_at(c[1]) == n]
+                changed, scale = found or (C_m, 1.0)
+                done = self._follow_callouts(img, ents, callouts, C_img, C_m, changed, scale, b, spots)
+                self._follow_loose(img, [e for e in ents if id(e) not in done], moves, C_img, C_m, scale, b, spots)
             add(b, spots)
         return out, maybe
