@@ -14,7 +14,10 @@ The result is saved, so after building it once every search is instant.
 
 from __future__ import annotations
 
+import os
+import pickle
 import re
+import tempfile
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -23,6 +26,7 @@ import numpy as np
 import pymupdf
 
 import finder
+import page_text
 
 IDX_DPI = 144                 # manuals are 72 dpi images: 2x is plenty
 COUNT_RE = finder.COUNT_RE
@@ -180,7 +184,22 @@ def _badge_areas(img: np.ndarray, centres, k: float) -> np.ndarray:
     return out
 
 
+class ReadLength(str):
+    """The length on a badge, read from a scanned set ("?": unreadable)."""
+    disc = False                  # a round badge (axles) or a square one (beams)
+
+    @classmethod
+    def of(cls, word):
+        out = cls(word[4])
+        out.disc = bool(word[6])
+        return out
+
+
 def badge_similarity(a, b) -> float:
+    if isinstance(a, ReadLength) and isinstance(b, ReadLength):
+        if "?" in (a, b):
+            return BADGE_SAME
+        return SCAN_SAME if a == b else SCAN_OTHER
     if isinstance(a, str) or isinstance(b, str):
         return 1.0 if (isinstance(a, str) and isinstance(b, str) and a == b) else 0.0
     x, y = a - a.mean(), b - b.mean()
@@ -269,18 +288,37 @@ def _bag_previews(img: np.ndarray, words, labels, k: float) -> set:
     return out
 
 
+def _usual_words(page, z: float) -> list:
+    """The page's words, on scanned pages (stored z times larger) in the usual size."""
+    words = page_text.words(page)
+    return words if z <= 1 else [(*(v / z for v in w[:4]), *w[4:]) for w in words]
+
+
 def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray] = None,
-                    words=None) -> list[Entry]:
-    """Cut out the part drawn above every "Nx" label on a page."""
-    words = words if words is not None else page.get_text("words")
+                    words=None, scanned: bool = False) -> list[Entry]:
+    """Cut out the part drawn above every "Nx" label on a page.
+
+    Scanned pages are stored larger. Their words and the entries' boxes are in the
+    usual size here, so that all pages compare; _build() converts the boxes back."""
+    z = page_text.scale(page)
+    words = words if words is not None else _usual_words(page, z)
     labels = _count_labels(words)
     if not labels:
         return []
     k = IDX_DPI / 72.0
+    scanned = scanned or z > 1          # (a set can have scanned and other books)
+    if z > 1:
+        img = finder.render(page, round(IDX_DPI / z))
+        img = cv2.resize(img, (round(page.rect.width / z * k), round(page.rect.height / z * k)))
     img = img if img is not None else finder.render(page, IDX_DPI)
     H, W = img.shape[:2]
     text = _words_mask(img.shape, words, k)
     tb = text_badges(img, words, k)
+    if scanned:
+        found = words if z > 1 else page_text.lengths(page)
+        tb = [(ReadLength(t), c) for t, c in tb] + [
+            (ReadLength.of(w), ((w[0] + w[2]) / 2 * k, (w[1] + w[3]) / 2 * k)) for w in found
+            if w[5] == page_text.BADGE]
     badges = _badge_areas(img, [c for _, c in tb] + [(x, y) for x, y, _ in
                                                     _badge_candidates(img.astype(np.int16), k)], k)
     # Every label proposes the pictures it could belong to; afterwards each picture
@@ -406,7 +444,7 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
         got.update(assign([q for idx, w in lost for q in propose(idx, w, close, True, FAR_REACH)],
                           [key for key, _ in got.values()]))
 
-    previews = _bag_previews(img, words, labels, k)
+    previews = _bag_previews(img, words, labels, k) if z <= 1 else set()    # (scans are older than those)
     out = []
     for idx, (key, (w, box, crop, mask)) in got.items():
         if idx in previews:
@@ -424,7 +462,7 @@ def extract_entries(page: pymupdf.Page, book: int = 0, img: Optional[np.ndarray]
                 d = abs(cx - x1) + abs(cy - y0)
                 if found is None or d < found[2]:
                     found = (t, (cx, cy), d)
-        if found is None:
+        if found is None and not scanned:
             found = find_badge(img, e.box, k)   # number as picture (older manuals)
         if found is None:
             continue
@@ -483,6 +521,20 @@ def _ncc(a: np.ndarray, b: np.ndarray, m: np.ndarray) -> float:
     return float((x * y).sum() / d) if d > 0 else 0.0
 
 
+def _best_shift(a: np.ndarray, b: np.ndarray, m: np.ndarray) -> float:
+    """The best _ncc() of a and b with a shifted by up to 2 px, all 25 shifts at once."""
+    k = (m > 0).astype(np.float32)
+    n = float(k.sum())
+    if n < 10:
+        return 0.0
+    wide = cv2.copyMakeBorder(a, 2, 2, 2, 2, cv2.BORDER_REPLICATE) - float(cv2.mean(a)[0])
+    y = (b - float(cv2.mean(b, m)[0])) * k
+    at_shifts = lambda im, t: cv2.matchTemplate(im, t, cv2.TM_CCORR).astype(float)
+    spread = at_shifts(wide * wide, k) - at_shifts(wide, k) ** 2 / n
+    d = np.sqrt(np.maximum(spread, 0) * float((y.astype(float) ** 2).sum()))
+    return float(np.divide(at_shifts(wide, y), d, out=np.zeros_like(d), where=d > 1e-3).max())
+
+
 def similarity(s: Feat, p: Feat) -> dict:
     """Compare a step entry `s` with a parts list entry `p` (resized onto p)."""
     h, w = p.mask.shape
@@ -492,13 +544,7 @@ def similarity(s: Feat, p: Feat) -> dict:
     union = cv2.countNonZero(cv2.bitwise_or(sm, p.mask))
     iou = inter / union if union else 0.0
     # shading pattern, allowing a 1-2 px shift
-    best = -1.0
-    both = cv2.bitwise_or(sm, p.mask)
-    for dy in (-2, -1, 0, 1, 2):
-        for dx in (-2, -1, 0, 1, 2):
-            M = np.float32([[1, 0, dx], [0, 1, dy]])
-            shifted = cv2.warpAffine(sg, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
-            best = max(best, _ncc(shifted, p.gray, both))
+    best = _best_shift(sg, p.gray, cv2.bitwise_or(sm, p.mask))
     if s.badge is not None and p.badge is not None:
         badge = badge_similarity(s.badge, p.badge)
     elif s.badge is None and p.badge is None:
@@ -522,9 +568,11 @@ W_COLOUR = 0.01
 W_ASPECT = 0.25
 MAYBE_MARGIN = 0.05           # 2nd guess this close to the 1st -> show as "maybe"
 CHECK_GAP = 0.20              # runner-up this close, and the quantities disagree -> "maybe"
+SETTLE_FIT = 0.3              # the counts only move a piece to its 2nd guess if the picture fits this well
 CACHE_VERSION = 21
 
 
+SCAN_SAME, SCAN_OTHER = 1.3, 0.4      # scanned sets: the pictures say less, and a number can be misread
 W_BADGE = 1.0                 # axle length badges: same number +, other number -
 BADGE_SAME = 0.82             # badge similarity above this = same number
 BADGE_ONLY_STEP = 0.40        # step shows a length badge, the parts list entry doesn't
@@ -601,6 +649,9 @@ class Index:
     step_numbers: dict = field(default_factory=dict)  # (book, page) -> step numbers printed on it
     models: list = field(default_factory=list)   # (book, page) where each model starts, if the set
                                                  # builds several from the same pieces (3-in-1)
+    scan_words: dict = field(default_factory=dict)   # (book, page) -> what was read on a scanned page
+    scales: dict = field(default_factory=dict)       # (book, page) -> how much larger than usual a
+                                                     # scanned page is stored (see page_text)
 
     # -------------------------------------------------- several models from one set
     def model_of(self, book: int, page: int) -> int:
@@ -621,7 +672,6 @@ class Index:
     # -------------------------------------------------- corrections by hand
     def key_of(self, e: Entry) -> str:
         """entry_key for a step entry itself."""
-        import os
         return (f"{os.path.basename(self.paths[e.book]).lower()}:{e.page}:"
                 f"{round(e.label[0])}:{round(e.label[1])}")
 
@@ -715,8 +765,9 @@ class Index:
 
         When part A is found more often than the parts list says and a look-alike B
         (a close runner-up) less often, the entries between them are marked "check":
-        shown as "maybe" for both. Nothing is moved from A to B: picking for the
-        totals moved pieces to the wrong part more often than not."""
+        shown as "maybe" for both. Nothing is moved from A to B just because it
+        brings the totals closer: that was wrong more often than not. Only if
+        everything adds up exactly, _settle() decides."""
         gap = CHECK_GAP if gap is None else gap
         found = {}                    # (part, model) -> pieces
         fixed = {**self.learned, **self.fixed}
@@ -749,7 +800,32 @@ class Index:
                 self.checks[i] = k
                 surplus[a] -= n
                 deficit[b] -= n
+        self.settled = self._settle()
         return self.checks
+
+    def _settle(self) -> dict:
+        """{step entry: part} for "maybe" entries that the parts list decides: one of the
+        two parts has all its pieces without them, and the other is short of exactly
+        these. If it doesn't add up exactly, or the entry isn't a near-tie and the
+        picture hardly fits, they stay "maybe"."""
+        self.settled = {}
+        sure, open_ = {}, {}
+        for i in range(len(self.cands)):
+            parts = self._entry_parts(i)
+            for j, ok in parts:
+                (sure if ok else open_).setdefault(j, []).append(i)
+        found = lambda entries: self.pieces([self.steps[i] for i in entries]) if entries else 0
+        full = lambda j: found(sure.get(j, [])) >= self.plist[j].count
+        out = {}
+        for j, entries in open_.items():
+            if any(self.checks.get(i) == j and next(sc for sc, k in self.cands[i] if k == j) < SETTLE_FIT
+                   for i in entries):
+                continue
+            others = {k for i in entries for k, _ in self._entry_parts(i)} - {j}
+            if not full(j) and all(full(k) for k in others) \
+                    and found(sure.get(j, []) + entries) == self.plist[j].count:
+                out.update((i, j) for i in entries)
+        return out
 
     def entry_at(self, book: int, page: int, rect) -> Optional[tuple]:
         """The entry a selection points at: ("plist", j) or ("step", i)."""
@@ -785,6 +861,8 @@ class Index:
             return [(self.fixed[i], True)] if self.fixed[i] >= 0 else []
         if i in self.learned:
             return [(self.learned[i], True)]
+        if i in getattr(self, "settled", {}):
+            return [(self.settled[i], True)]
         c = self.cands[i]
         if not c:
             return []
@@ -813,19 +891,28 @@ class Index:
 
 
 def _extract_job(args):
-    path, book, pages = args
+    path, book, pages, scanned = args
     doc = pymupdf.open(path)
-    out, marks = [], {}
+    out, marks, sizes, read = [], {}, {}, {}
     for p in pages:
         page = doc[p]
-        words = page.get_text("words")
+        z = page_text.scale(page)
+        if z > 1:
+            sizes[(book, p)] = z
+            read[(book, p)] = page_text.words(page)
+        words = _usual_words(page, z)
         marks[(book, p)] = _page_marks(words)
         if _count_labels(words):
-            out += extract_entries(page, book, words=words)
-    return out, marks
+            out += extract_entries(page, book, words=words, scanned=scanned)
+    return out, marks, sizes, read
 
 
-_PL = None
+_PL, _PL_FILE = None, None
+
+
+def _one_thread():
+    """In every worker process: they share the processor, so OpenCV shouldn't start threads."""
+    cv2.setNumThreads(1)
 
 
 def _init_pairs(plist):
@@ -833,8 +920,20 @@ def _init_pairs(plist):
     _PL = [Feat(e) for e in plist]
 
 
-def _pairs_job(steps):
+def _use_parts(path):
+    """Read the parts list from a file, once per worker process: that's quicker than
+    starting new processes with it."""
+    global _PL_FILE
+    if _PL_FILE != path:
+        with open(path, "rb") as f:
+            _init_pairs(pickle.load(f))
+        _PL_FILE = path
+
+
+def _pairs_job(steps, parts_file=None):
     """First pass: the best POOL parts for each step entry, by picture."""
+    if parts_file:
+        _use_parts(parts_file)
     res = []
     for s in steps:
         sf = Feat(s)
@@ -850,9 +949,11 @@ def _pairs_job(steps):
     return res
 
 
-def _mirror_job(items):
+def _mirror_job(items, parts_file=None):
     """Second pass: left/right versions of a part look alike, so check the best few
     mirrored. items: [(step entry, candidates best first)]."""
+    if parts_file:
+        _use_parts(parts_file)
     res = []
     for s, cands in items:
         sf, top = Feat(s), []
@@ -1177,7 +1278,6 @@ def resolve_lookalikes(steps, plist, cands, groups, duels, models=()) -> tuple:
 
 def cache_path(paths: list, cache_dir: str) -> str:
     import hashlib
-    import os
     h = hashlib.sha1(str(CACHE_VERSION).encode())
     for p in paths:
         st = os.stat(p)
@@ -1367,6 +1467,40 @@ def check_submodels(steps, plist, cands, marks, submodels, models) -> None:
 SUBBUILD_LABEL = 1.4           # "2x" on a sub-build is printed twice as tall as a part's
 
 
+def _check_lengths(plist) -> None:
+    """Scanned parts lists: work out unreadable length numbers, and correct misread ones.
+
+    Axles are all drawn to the same scale there, and so are beams: every unit makes the
+    picture wider by the same amount."""
+    for disc in (True, False):
+        rows = []                              # (width, entry) of long, thin parts
+        for e in plist:
+            w, h = e.box[2] - e.box[0], e.box[3] - e.box[1]
+            if isinstance(e.badge, ReadLength) and e.badge.disc == disc and h < 0.65 * w:
+                rows.append((w, e))
+        known = [(w, int(e.badge)) for w, e in rows if e.badge.isdigit()]
+        best = (0, 0.0, 1.0, 0.0)
+        for w1, n1 in known:
+            for w2, n2 in known:
+                if n2 <= n1 or w2 <= w1:
+                    continue
+                unit = (w2 - w1) / (n2 - n1)
+                start = w1 - unit * n1
+                if not 0 <= start <= 2.5 * unit:
+                    continue
+                off = [abs((w - start) / unit - n) for w, n in known]
+                fit = [o for o in off if o < 0.3]
+                best = max(best, (len(fit), -sum(fit), unit, start))
+        fits, _, unit, start = best
+        if fits < 3 or fits < 0.6 * len(known):
+            continue
+        for w, e in rows:
+            n = (w - start) / unit
+            if abs(n - round(n)) < 0.3 and round(n) >= 2 and str(round(n)) != e.badge:
+                e.badge = ReadLength(round(n))
+                e.badge.disc = disc
+
+
 def _split_entries(entries) -> tuple:
     """(parts list entries, step entries). Left out: "build this twice" labels, which
     aren't parts, and leftovers on the parts list pages."""
@@ -1381,28 +1515,39 @@ def _split_entries(entries) -> tuple:
     return plist, steps
 
 
-def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
-                page_counts: Optional[list] = None) -> Optional[Index]:
+def build_index(paths: list, workers: int = 8, **kw) -> Optional[Index]:
+    """_build() with worker processes and a folder for what they share."""
+    from concurrent.futures import ProcessPoolExecutor
+    with tempfile.TemporaryDirectory(prefix="brick_", ignore_cleanup_errors=True) as shared, \
+            ProcessPoolExecutor(workers, initializer=_one_thread) as ex:
+        return _build(paths, ex, os.path.join(shared, "parts"), **kw)
+
+
+def _build(paths: list, ex, parts_file: str, progress=None, cancelled=None,
+           page_counts: Optional[list] = None) -> Optional[Index]:
     """Read all PDFs of a set and match every parts-box entry to the parts list.
     progress(done, total) is called along the way. Returns None if cancelled."""
-    from concurrent.futures import ProcessPoolExecutor
     jobs = []
+    scanned = any(page_text.has_scans(pymupdf.open(p)) for p in paths)
     for b, path in enumerate(paths):
         n = page_counts[b] if page_counts else pymupdf.open(path).page_count
-        jobs += [(path, b, list(range(p, min(p + 8, n)))) for p in range(0, n, 8)]
-    entries, marks = [], {}
-    with ProcessPoolExecutor(workers) as ex:
-        futs = [ex.submit(_extract_job, j) for j in jobs]
-        for k, f in enumerate(futs):
-            if cancelled and cancelled():
-                ex.shutdown(cancel_futures=True)
-                return None
-            found, page_marks = f.result()
-            entries += found
-            marks.update(page_marks)
-            if progress:
-                progress(k + 1, 2 * len(jobs))
+        jobs += [(path, b, list(range(p, min(p + 8, n))), scanned) for p in range(0, n, 8)]
+    entries, marks, sizes, read = [], {}, {}, {}
+    futs = [ex.submit(_extract_job, j) for j in jobs]
+    for k, f in enumerate(futs):
+        if cancelled and cancelled():
+            ex.shutdown(cancel_futures=True)
+            return None
+        found, page_marks, page_sizes, page_words = f.result()
+        read.update(page_words)
+        entries += found
+        marks.update(page_marks)
+        sizes.update(page_sizes)
+        if progress:
+            progress(k + 1, 2 * len(jobs))
     plist, steps = _split_entries(entries)
+    if scanned:
+        _check_lengths(plist)
     submodels = find_submodels(steps, marks)
     for times, members, _ in submodels:
         for i in members:
@@ -1418,65 +1563,79 @@ def build_index(paths: list, workers: int = 8, progress=None, cancelled=None,
     group, similar = list(range(len(steps))), {}
     if plist and steps:
         chunks = [steps[i:i + 12] for i in range(0, len(steps), 12)]
-        with ProcessPoolExecutor(workers, initializer=_init_pairs, initargs=(plist,)) as ex:
-            futs = [ex.submit(_pairs_job, c) for c in chunks]
-            for k, f in enumerate(futs):
-                if cancelled and cancelled():
-                    ex.shutdown(cancel_futures=True)
-                    return None
-                cands += f.result()
-                if progress:
-                    progress(len(jobs) + int(0.95 * len(jobs) * (k + 1) / len(chunks)), 2 * len(jobs))
-            scale = drawing_scale(steps, plist, cands)
-            if scale is not None:
-                cands = [sorted(((sc - size_penalty(e, plist[j], scale), j) for sc, j in c), reverse=True)
-                         for e, c in zip(steps, cands)]
-            items = list(zip(steps, cands))
-            cands = []
-            for f in [ex.submit(_mirror_job, items[i:i + 24]) for i in range(0, len(items), 24)]:
-                cands += f.result()
-            models = find_models(steps, plist, cands, [(*k, max(v)) for k, v in sorted(numbers.items())])
-            check_submodels(steps, plist, cands, marks, submodels, models)
-            if scale is not None:
-                groups, links = ex.submit(_group_job, steps).result()
-                near = [[] for _ in steps]
-                for g in groups:
-                    shared = _near(_group_scores(g, cands))
-                    for i in g:
-                        near[i] = list(dict.fromkeys(shared + _near(cands[i])))
-                items, duels = list(zip(steps, near)), []
-                for f in [ex.submit(_duel_job, (plist, scale, items[i:i + 100])) for i in range(0, len(items), 100)]:
-                    duels += f.result()
-                cands, left = resolve_lookalikes(steps, plist, cands, groups, duels, models)
-                for n, g in enumerate(groups):
-                    for i in g:
-                        group[i] = n
-                for n, i in enumerate(sorted(left), len(groups)):
-                    group[i] = n                # shown to be a different part: on its own
-                for a, b, d in links:
-                    similar.setdefault(a, []).append((d, b))
-                    similar.setdefault(b, []).append((d, a))
-            cands = [c[:3] for c in cands]
+        with open(parts_file, "wb") as fh:
+            pickle.dump(plist, fh)
+        futs = [ex.submit(_pairs_job, c, parts_file) for c in chunks]
+        for k, f in enumerate(futs):
+            if cancelled and cancelled():
+                ex.shutdown(cancel_futures=True)
+                return None
+            cands += f.result()
             if progress:
-                progress(2 * len(jobs), 2 * len(jobs))
+                progress(len(jobs) + int(0.95 * len(jobs) * (k + 1) / len(chunks)), 2 * len(jobs))
+        scale = drawing_scale(steps, plist, cands)
+        if scale is not None:
+            cands = [sorted(((sc - size_penalty(e, plist[j], scale), j) for sc, j in c), reverse=True)
+                     for e, c in zip(steps, cands)]
+        items = list(zip(steps, cands))
+        cands = []
+        for f in [ex.submit(_mirror_job, items[i:i + 24], parts_file) for i in range(0, len(items), 24)]:
+            cands += f.result()
+        models = find_models(steps, plist, cands, [(*k, max(v)) for k, v in sorted(numbers.items())])
+        check_submodels(steps, plist, cands, marks, submodels, models)
+        if scale is not None:
+            groups, links = ex.submit(_group_job, steps).result()
+            near = [[] for _ in steps]
+            for g in groups:
+                shared = _near(_group_scores(g, cands))
+                for i in g:
+                    near[i] = list(dict.fromkeys(shared + _near(cands[i])))
+            items, duels = list(zip(steps, near)), []
+            for f in [ex.submit(_duel_job, (plist, scale, items[i:i + 100])) for i in range(0, len(items), 100)]:
+                duels += f.result()
+            cands, left = resolve_lookalikes(steps, plist, cands, groups, duels, models)
+            for n, g in enumerate(groups):
+                for i in g:
+                    group[i] = n
+            for n, i in enumerate(sorted(left), len(groups)):
+                group[i] = n                # shown to be a different part: on its own
+            for a, b, d in links:
+                similar.setdefault(a, []).append((d, b))
+                similar.setdefault(b, []).append((d, a))
+        cands = [c[:3] for c in cands]
+        if progress:
+            progress(2 * len(jobs), 2 * len(jobs))
     for e in steps:          # step crops aren't needed after matching
         e.image = e.mask = None
+    for e in plist + steps:
+        z = sizes.get((e.book, e.page), 1.0)
+        if z > 1:
+            e.box, e.label = tuple(v * z for v in e.box), tuple(v * z for v in e.label)
     idx = Index(list(paths), plist, steps, cands, group=group, similar=similar,
-                step_numbers=numbers, models=models)
+                step_numbers=numbers, models=models, scan_words=read, scales=sizes)
+    _share_words(idx)
     idx.compute_checks()
     return idx
 
 
+def _share_words(idx):
+    """Scanned pages are read only once: everything else gets the words from here."""
+    for (b, p), words in getattr(idx, "scan_words", {}).items():
+        page_text.remember(idx.paths[b], p, words)
+
+
 def load_or_build(paths: list, cache_dir: str, **kw) -> Optional[Index]:
-    import os
-    import pickle
     cp = cache_path(paths, cache_dir)
     if os.path.exists(cp):
         try:
             with open(cp, "rb") as f:
                 idx = pickle.load(f)
             idx.paths = list(paths)
-            return idx
+            # Saved before the app could read scanned manuals?
+            if idx.plist and idx.steps or hasattr(idx, "scales") and idx.scales or not any(
+                    page_text.has_scans(pymupdf.open(p)) for p in paths):
+                _share_words(idx)
+                return idx
         except Exception:
             pass
     idx = build_index(paths, **kw)

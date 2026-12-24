@@ -86,7 +86,7 @@ have no PDFs on lego.com.
    the book number on their cover. LEGO's file names (like `6029710.pdf`)
    don't follow book order.
    The app then reads the manual once in the background ("Reading the
-   manual…", about 10 seconds). The result is saved in `.cache`, so the next
+   manual…", about 5 to 25 seconds on a fast PC). The result is saved in `.cache`, so the next
    time it's instant.
 2. Click **Parts list** and **drag a box** around the piece you want. You can
    also pick a piece from any step's parts box. The box can be loose.
@@ -298,7 +298,8 @@ times the same pin can't be a part the list has 20 of.
 
 The parts list quantities are also used as a check: when a part is found more
 often than the list says and a look-alike less often, the doubtful entries
-are marked **maybe** for both instead of guessing.
+are marked **maybe** for both instead of guessing. Only when one of the two parts is
+complete without them, and the other is missing exactly these, the quantities decide.
 
 Tested on nineteen sets ("exact" = the count found is exactly the parts list
 quantity). The matching settings were tuned on the first two. The rules for
@@ -307,15 +308,15 @@ may do a bit worse:
 
 | Set | Different pieces | Exact |
 |---|---|---|
-| 9515 (Star Wars, 2012) | 234 | 86% |
-| 42115 (Technic, 2020) | 294 | 94% |
+| 9515 (Star Wars, 2012) | 234 | 87% |
+| 42115 (Technic, 2020) | 294 | 95% |
 | 41395 (Friends, 2020) | 284 | 94% |
-| 76139 (Batman, 2019) | 496 | 95% |
+| 76139 (Batman, 2019) | 496 | 96% |
 | 60215 (City, 2019) | 208 | 92% |
 | 21034 (Architecture, 2017) | 98 | 98% |
 | 7965 (Star Wars, 2011) | 249 | 86% |
 | 10497 (Icons, 2022) | 287 | 97% |
-| 10220 (Creator Expert, 2011) | 233 | 97% |
+| 10220 (Creator Expert, 2011) | 233 | 98% |
 | 8110 (Technic, 2011) | 223 | 94% |
 | 70618 (Ninjago, 2017) | 473 | 89% |
 | 75257 (Star Wars, 2019) | 356 | 90% |
@@ -323,7 +324,7 @@ may do a bit worse:
 | 10265 (Creator Expert, 2020) | 359 | 98% |
 | 31109 (Creator 3-in-1, 2020) | 359 | 92% |
 | 75301 (Star Wars, 2021) | 137 | 85% |
-| 31088 (Creator 3-in-1, 2019) | 83 | 99% |
+| 31088 (Creator 3-in-1, 2019) | 83 | 100% |
 | 31120 (Creator 3-in-1, 2021) | 318 | 96% |
 | 31058 (Creator 3-in-1, 2017) | 67 | 99% |
 
@@ -344,11 +345,27 @@ find. The app says so for those parts ("Minifig part, shown built"). Other
 weak spots: pieces drawn very differently in the steps than in the parts
 list, and long hoses that only differ in length.
 
-## Manuals without a text parts list
+## Scanned manuals
 
-Older or scanned manuals have no text labels. Then the app falls back to
-**picture search**, which looks for the picked picture on every page. Picture
-search is also used when **Same colour only** is off (to find the shape in
+Some older PDFs on lego.com (from about 2008 to 2010) are only pictures of the pages,
+without any text. The app reads the numbers on them itself: the "2x" labels, the
+element IDs, the step numbers and the length numbers of axles and beams. This is done
+by a small network (`digits.onnx`, 0.4 MB), trained on the digits of manuals that do
+have text. Everything then works as usual, but reading such a manual the first time
+takes longer (about 30 seconds), and the results are less exact:
+
+| Set | Different pieces read | Exact |
+|---|---|---|
+| 8043 (Technic, 2010; two of its three books are scanned) | 135 | 82% |
+| 7676 (Star Wars, 2008) | 202 | 75% |
+
+A few parts are missing from the overview, because their number is printed too
+unclearly. These two sets were also used to work out the rules, so others may do worse.
+
+## Manuals without a readable parts list
+
+If there's no parts list the app can read, it falls back to **picture search**,
+which looks for the picked picture on every page. Picture search is also used when **Same colour only** is off (to find the shape in
 any colour). Its settings are under **Picture search** at the bottom of the
 side panel; click the title to fold them out.
 
@@ -407,6 +424,7 @@ The mouse wheel flips pages when the whole page is visible. Ctrl+wheel zooms.
 | `app.py` | The desktop app |
 | `where_added.py` | Estimates where a piece was added, by comparing a step with the one before |
 | `manual_index.py` | Reads the parts boxes and parts list of a manual |
+| `page_text.py` | The words on a page; reads the numbers on scanned pages |
 | `finder.py` | Picture search (also a command-line tool) |
 | `lego_download.py` | Finds and downloads manuals on lego.com |
 | `library.py` | Recent sets, bookmarks, missing pieces and their export |

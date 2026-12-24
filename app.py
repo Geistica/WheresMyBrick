@@ -36,6 +36,7 @@ import icon
 import lego_download
 import library
 import manual_index
+import page_text
 import part_names
 import update_check
 import where_added
@@ -2035,9 +2036,10 @@ class App:
                                         "so there's no parts overview. Picture search still works.")
         else:
             self.index = idx
+            self._parts_pages = None          # scanned parts lists are known only now
             idx.set_corrections(self.set_state.corrections if self.set_state else {})
             self.where = where_added.WhereAdded([path for path, _ in self.books], idx.steps,
-                                                self.settings.worker_count)
+                                                self.settings.worker_count, getattr(idx, "scales", None))
             if self.settings.show_added:
                 self.where.warm_up()
             self._uses = idx.all_uses()
@@ -2073,7 +2075,7 @@ class App:
             return
         if self._parts_pages is None:
             self._parts_pages = [g for g in range(len(self.pages))
-                                 if sum(1 for w in self.page_obj(g).get_text("words")
+                                 if sum(1 for w in page_text.known(self.page_obj(g))
                                         if re.fullmatch(r"\d{6,7}", w[4])) >= 10]
         targets = self._parts_pages or [
             g for g in range(len(self.pages))
@@ -2991,7 +2993,7 @@ class App:
     @staticmethod
     def _parts_list_qty(page, rect):
         """If the selection is on a parts list page, read its "Nx" quantity label."""
-        words = page.get_text("words")
+        words = page_text.known(page)
         if sum(1 for w in words if re.fullmatch(r"\d{6,7}", w[4])) < 10:
             return None          # not a parts list page (no element IDs)
         x0, y0, x1, y1 = rect
@@ -3268,7 +3270,7 @@ def selftest(out_path, pdfs):
             idx = manual_index.load_or_build(pdfs, tmp, workers=4)
         report["index"] = {"entries": len(idx.steps), "parts": len(idx.plist), "seconds": round(time.time() - t, 1)}
         t = time.time()
-        wa = where_added.WhereAdded(list(idx.paths), idx.steps)
+        wa = where_added.WhereAdded(list(idx.paths), idx.steps, scales=getattr(idx, "scales", None))
         pages = sorted({(e.book, e.page) for e in idx.steps})[:15]
         report["where_added"] = {"pages": len(pages), "pieces_placed": sum(len(wa.page(*bp)) for bp in pages),
                                  "maybe": sum(len(wa.maybe[bp]) for bp in pages),

@@ -21,6 +21,7 @@ assumes a colour.
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import threading
@@ -31,6 +32,8 @@ from typing import Optional
 import cv2
 import numpy as np
 import pymupdf
+
+import page_text
 
 try:
     import spot_model                # weights, written by train_spots.py
@@ -63,7 +66,8 @@ NUM_RE = re.compile(r"^\d{1,3}$")
 
 
 def _render(page: pymupdf.Page) -> np.ndarray:
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(Z, Z), alpha=False, colorspace=pymupdf.csRGB)
+    z = Z / page_text.scale(page)              # scanned pages are stored larger
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False, colorspace=pymupdf.csRGB)
     rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, 3)
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
@@ -302,8 +306,9 @@ def _model_mask(img: np.ndarray, page: pymupdf.Page, entries, lab, bg, panels) -
     for e in entries:            # the parts box pictures themselves, in any case
         x0, y0, x1, y1 = (int(v * Z) for v in e.box)
         m[max(0, y0 - 6):y1 + 6, max(0, x0 - 6):x1 + 6] = 0
-    for w in page.get_text("words"):
-        x0, y0, x1, y1 = (int(v * Z) for v in w[:4])
+    z = Z / page_text.scale(page)
+    for w in page_text.words(page):
+        x0, y0, x1, y1 = (int(v * z) for v in w[:4])
         m[max(0, y0 - 3):y1 + 3, max(0, x0 - 3):x1 + 3] = 0
     top, bottom, left, right = (max(int(14 * Z), f + 6 if f else 0)    # bleed from the next page
                                 for f in _frame(lab, bg))
@@ -371,7 +376,9 @@ class WhereAdded:
     """Estimates, per page, where each parts-box entry's piece went on the model.
     Thread-safe; opens its own copies of the PDFs."""
 
-    def __init__(self, paths: list[str], entries, threads: int = 0):
+    def __init__(self, paths: list[str], entries, threads: int = 0, scales: Optional[dict] = None):
+        """scales: {(book, page): how much larger than usual that page is stored} for
+        scanned pages. Everything in here is in the usual size; page() converts back."""
         self.paths = paths
         self._docs = {}
         self._lock = threading.Lock()
@@ -386,7 +393,15 @@ class WhereAdded:
         self._num_size = {}               # book -> font sizes of step numbers
         self._step_nums = {}              # (book, page) -> step numbers on it
         self._by_page = {}
+        self._scales = scales or {}
+        self._real_id = {}                # id(usual size copy) -> id(entry)
         for e in entries:
+            z = self._scales.get((e.book, e.page), 1.0)
+            if z > 1:
+                own = copy.copy(e)
+                own.box, own.label = tuple(v / z for v in e.box), tuple(v / z for v in e.label)
+                self._real_id[id(own)] = id(e)
+                e = own
             self._by_page.setdefault((e.book, e.page), []).append(e)
         self.cache = {}                   # (book, page) -> {id(entry): [boxes in pt]}
         self.maybe = {}                   # the same for spots the model isn't sure about
@@ -405,6 +420,7 @@ class WhereAdded:
         with steps of their own. (Sub-steps have no parts box above their number.)"""
         if book not in self._num_size:
             doc, seen, boxed = self._doc(book), {}, Counter()
+            self._scan_heights(book)
             pages = sorted(i for b, i in self._by_page if b == book)
             for i in pages[::max(1, len(pages) // 120)] if len(pages) > 240 else pages:
                 for n, size, bb in self._numbers(doc[i], None):
@@ -427,9 +443,35 @@ class WhereAdded:
                                     if any(abs(size - z) < 1.01 for z in sizes)]
         return self._step_nums[key]
 
+    def _scan_heights(self, book):
+        """On scanned pages the height of a number is only measured: 34, 35 or 36 is the
+        same print size. {book: [(from, to, size)]}"""
+        heights = sorted({w[3] - w[1] for b, i in self._scales if b == book
+                          for w in self._scan_numbers(self._doc(b)[i])})
+        groups = []
+        for h in heights:
+            if groups and h < 1.05 * groups[-1][-1] and h < 1.25 * groups[-1][0]:
+                groups[-1].append(h)
+            else:
+                groups.append([h])
+        self._heights = {**getattr(self, "_heights", {}), book: [(g[0], g[-1], float(np.mean(g))) for g in groups]}
+
     @staticmethod
-    def _numbers(page, size):
+    def _scan_numbers(page) -> list:
+        z = page_text.scale(page)
+        return [(*(v / z for v in w[:4]), w[4]) for w in page_text.words(page)
+                if NUM_RE.match(w[4]) and w[5] != page_text.BADGE]
+
+    def _numbers(self, page, size):
         out = []
+        if page_text.is_scan(page):
+            sizes = [s for groups in getattr(self, "_heights", {}).values() for s in groups]
+            for *bb, text in self._scan_numbers(page):
+                h = bb[3] - bb[1]
+                h = min((s for a, b, s in sizes if a - 0.01 <= h <= b + 0.01), key=lambda s: abs(s - h), default=h)
+                if size is None or abs(h - size) < 1.01:
+                    out.append((int(text), h, tuple(bb)))
+            return out
         for b in page.get_text("dict")["blocks"]:
             for line in b.get("lines", []):
                 for s in line["spans"]:
@@ -460,6 +502,8 @@ class WhereAdded:
         are in many manuals, so it has to be so on most of the sampled pages."""
         if book not in self._has_outlines:
             pages = sorted(i for b, i in self._by_page if b == book)
+            if any(b == book for b, _ in self._scales):
+                pages = []                      # scanned: older than the outlines
             sample = [pages[int((k + 0.5) * len(pages) / 12)] for k in (3, 8, 5, 10, 1, 6, 9, 2, 7, 4, 11, 0)] \
                 if len(pages) >= 12 else pages
             yes = seen = 0
@@ -1056,6 +1100,13 @@ class WhereAdded:
         return None
 
     def _compute(self, book, i):
+        z = self._scales.get((book, i), 1.0)
+        both = self._compute_usual(book, i)
+        return both if z <= 1 else tuple(
+            {self._real_id.get(eid, eid): [tuple(v * z for v in b) for b in boxes] for eid, boxes in found.items()}
+            for found in both)
+
+    def _compute_usual(self, book, i):
         """(spots, spots that are less sure) of a page, both as page() returns them."""
         out, maybe = {}, {}
         img, m, nums = self._page(book, i)

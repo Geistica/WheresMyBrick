@@ -63,7 +63,7 @@ def keep(entry):
 
 a = Analysis([{app!r}], pathex=[{here!r}],
              datas=collect_data_files("sv_ttk")       # the theme's .tcl files and images
-             + [({net!r}, ".")],                 # the image network of "added here"
+             + [({net!r}, "."), ({digits!r}, ".")],   # the networks of "added here" and page_text
              excludes=["matplotlib", "scipy", "pandas", "IPython"])
 a.binaries = [b for b in a.binaries if keep(b)]
 a.datas = [d for d in a.datas if keep(d)]
@@ -100,6 +100,7 @@ def main():
     with open(spec, "w", encoding="utf-8") as f:
         f.write(SPEC.format(drop=DROP, app=os.path.join(HERE, "app.py"), here=HERE, name=NAME,
                             net=os.path.join(HERE, "spot_net.onnx"),
+                            digits=os.path.join(HERE, "digits.onnx"),
                             icon=icon, ver=ver))
     cmd = [sys.executable, "-m", "PyInstaller", spec, "--noconfirm", "--clean",
            "--distpath", os.path.join(HERE, "dist"), "--workpath", BUILD]
